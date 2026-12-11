@@ -10,7 +10,7 @@ Wire the existing erofs writer (crates/dna-core/src/erofs/writer.rs) into `crate
 
 ## [ ] cli-mke2fs: `dna mke2fs` command
 files: crates/dna-core/src/ext4/writer.rs, crates/dna-core/src/ext4/mod.rs, crates/dna-core/src/mke2fs.rs, crates/dna-core/src/fstree.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/mke2fs.rs
-Wire the existing ext4 writer into `crates/dna-core/src/mke2fs.rs` and `dna mke2fs`, replacing the stub. Options mirror the dna-tools mke2fs + e2fsdroid flow: `-t ext4`, `-b <block size>`, `-L <label>`, `-U <uuid>`, `-T <timestamp>`, `-I <inode size>`, `-S <fs_config file>`, `-C <file_contexts>`, `-a <mount point>`, `-s` (sparse output via the sparse module), then `<output.img> <source dir> [size]`. Size 0 or missing = smallest fitting image. Add a CLI-level test that builds and extracts back, comparing contents.
+Add `pub mod writer;` to crates/dna-core/src/ext4/mod.rs (the writer file exists but is not yet compiled; fix it until its tests pass), then wire the ext4 writer into `crates/dna-core/src/mke2fs.rs` and `dna mke2fs`, replacing the stub. Options mirror the dna-tools mke2fs + e2fsdroid flow: `-t ext4`, `-b <block size>`, `-L <label>`, `-U <uuid>`, `-T <timestamp>`, `-I <inode size>`, `-S <fs_config file>`, `-C <file_contexts>`, `-a <mount point>`, `-s` (sparse output via the sparse module), then `<output.img> <source dir> [size]`. Size 0 or missing = smallest fitting image. Add a CLI-level test that builds and extracts back, comparing contents.
 
 ## [ ] resize2fs: `dna resize2fs -M` (shrink ext4 to minimum)
 files: crates/dna-core/src/ext4/*.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
