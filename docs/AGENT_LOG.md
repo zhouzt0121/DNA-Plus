@@ -2,3 +2,4 @@
 - 2026-12-11 19:23 cli-mke2fs FAILED after 6 rounds: `dna mke2fs` command
 - 2026-12-11 19:53 resize2fs FAILED after 6 rounds: `dna resize2fs -M` (shrink ext4 to minimum)
 - 2026-12-11 19:55 readme done in 1 round(s) by bailu-2.9-preview: Chinese README
+- 2026-12-11 20:17 bootv4 done in 2 round(s) by bailu-2.9-preview: boot v4 / vendor_boot v4 repack fidelity

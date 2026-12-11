@@ -20,6 +20,6 @@ Pure-Rust `resize2fs` supporting `-M` (minimum size) and an explicit new size, f
 files: Cargo.toml, crates/dna-cli/src/main.rs, LICENSE, docs/AGENT_LOG.md
 Write README.md in Chinese: what DNA+ is (pure-Rust rewrite of DNA / dna-tools), architecture (dna-core / dna-cli / dna-jni), subcommand list with one-line usage each, build instructions (cargo, Android NDK target aarch64-linux-android), planned Android app (COUI-Kit Compose, Root and non-Root modes, Android 12+) and Slint desktop app, license GPL-3.0, the single C exception (zstd encoding via the `zstd` crate), credits: tao1996/DNA_Android, tao1996/dna-tools, ItosEO/COUI-Kit, AOSP, erofs-utils, e2fsprogs, f2fs-tools. Also note that all code was written by the Bailu model.
 
-## [ ] bootv4: boot v4 / vendor_boot v4 repack fidelity
+## [x] bootv4: boot v4 / vendor_boot v4 repack fidelity
 files: crates/dna-core/src/bootimg/*.rs, crates/dna-core/src/bootimg.rs, crates/dna-core/src/cpio.rs, crates/dna-core/src/compress.rs
 repack_boot for boot v4 and vendor_boot v4 must recompress the ramdisk with the same format as the original (detect gzip/lz4-legacy/lz4-frame/xz/lzma/zstd on unpack, store it, reuse on repack) and compute the vendor ramdisk table / bootconfig offsets exactly like AOSP mkbootimg. Add unit tests with synthetic v4 images round-tripped unpack→repack byte-identical when nothing changed.

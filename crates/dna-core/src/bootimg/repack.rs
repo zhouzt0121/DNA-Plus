@@ -242,10 +242,26 @@ pub fn repack_boot(
     hdr.set_second_size(0);
     hdr.set_dtb_size(0);
     hdr.set_bootconfig_size(0);
+    hdr.set_vendor_ramdisk_table_size(0);
+    hdr.set_vendor_ramdisk_table_entry_num(0);
+    // vendor_ramdisk_table_entry_size is set from the rebuilt table below
+    // (108 for v4); keep the cloned value until then.
 
     let header_file = in_path(HEADER_FILE);
     if header_file.exists() {
+        // `dump_hdr_file` writes cmdline+extra_cmdline concatenated, and
+        // `load_hdr_file` puts a <=512-byte value entirely into cmdline,
+        // clearing extra_cmdline. That loses the original split (and
+        // breaks byte-identical round-trips for v3/v4 images whose
+        // extra_cmdline is non-empty). If the loaded full cmdline is
+        // unchanged, restore the original cmdline/extra split.
+        let orig_cmdline = hdr.cmdline();
+        let orig_extra_cmdline = hdr.extra_cmdline();
         hdr.load_hdr_file(&header_file)?;
+        if hdr.full_cmdline() == format!("{}{}", orig_cmdline, orig_extra_cmdline) {
+            hdr.set_cmdline(&orig_cmdline);
+            hdr.set_extra_cmdline(&orig_extra_cmdline);
+        }
     }
 
     let mut out: Vec<u8> = Vec::new();
@@ -379,6 +395,14 @@ pub fn repack_boot(
 
     let mut ramdisk_table_bytes: Vec<u8> = Vec::new();
     if boot.hdr.vendor_ramdisk_table_size() > 0 {
+        // AOSP mkbootimg (vendor_boot v4): ramdisks are concatenated with
+        // no inter-entry padding; each table entry's ramdisk_offset is the
+        // running sum of the (recompressed) sizes of the preceding entries
+        // and ramdisk_size in the header is the total blob length. The blob
+        // as a whole is then page-aligned before the DTB, the DTB is
+        // page-aligned before the table, and the table is page-aligned
+        // before bootconfig. Table size/entry count/entry size in the
+        // header describe the raw (unpadded) table.
         let table = boot.vendor_ramdisk_table().to_vec();
         let entry_size = {
             let s = boot.hdr.vendor_ramdisk_table_entry_size() as usize;
@@ -391,6 +415,7 @@ pub fn repack_boot(
         let num = boot.hdr.vendor_ramdisk_table_entry_num() as usize;
         let ramdisk = boot.ramdisk().to_vec();
         let mut ramdisk_offset: u32 = 0;
+        let mut written_entries: u32 = 0;
         for i in 0..num {
             let start = i * entry_size;
             if start + entry_size > table.len() {
@@ -418,6 +443,9 @@ pub fn repack_boot(
             } else {
                 &[]
             };
+            // Per-entry fidelity: recompress with exactly the format that
+            // was detected (and stored in BootImg during unpack/parse) for
+            // this entry of the original image.
             let fmt = check_fmt_lg(orig_slice);
             let written_data: Vec<u8> =
                 if !skip_comp && !is_any_compressed(&data) && is_compressed(fmt) {
@@ -434,26 +462,20 @@ pub fn repack_boot(
             }
             ramdisk_table_bytes.extend_from_slice(&new_entry);
             ramdisk_offset += new_size;
+            written_entries += 1;
         }
-        // Table entry offsets and header sizes use raw byte lengths. Only the
-        // following DTB section starts on a page boundary.
         hdr.set_ramdisk_size(ramdisk_offset);
+        hdr.set_vendor_ramdisk_table_size(ramdisk_table_bytes.len() as u32);
+        hdr.set_vendor_ramdisk_table_entry_num(written_entries);
+        hdr.set_vendor_ramdisk_table_entry_size(entry_size as u32);
         file_align(&mut out, off_header, page_size);
     } else if ramdisk_cpio.exists() {
         let data = fs::read(&ramdisk_cpio)?;
-        let mut r_fmt = boot.r_fmt;
-        if !skip_comp
-            && !hdr.is_vendor()
-            && hdr.header_version() == 4
-            && r_fmt != Some(Format::Lz4Legacy)
-        {
-            eprintln!(
-                "RAMDISK_FMT: [{}] -> [{}]",
-                r_fmt.map(|f| f.name()).unwrap_or("none"),
-                Format::Lz4Legacy.name()
-            );
-            r_fmt = Some(Format::Lz4Legacy);
-        }
+        // Fidelity (boot v3/v4 and legacy alike): recompress with the same
+        // format detected on the original ramdisk during unpack/parse
+        // (boot.r_fmt: gzip / lz4_legacy / lz4_lg / lz4 frame / xz / lzma /
+        // zstd / bzip2). Do not force a different format for v4.
+        let r_fmt = boot.r_fmt;
         let written_data: Vec<u8> =
             if !skip_comp && !is_any_compressed(&data) && is_compressed(r_fmt) {
                 compress(r_fmt.unwrap(), &data)?
@@ -767,51 +789,51 @@ mod tests {
         img
     }
 
+    /// AOSP mkbootimg vendor_boot v4 layout, built through the real
+    /// header structs so offsets cannot drift from the parser:
+    /// header (page-aligned) | ramdisk blob (no inter-entry padding,
+    /// page-aligned as a whole) | dtb (page-aligned) | ramdisk table
+    /// (page-aligned) | bootconfig (page-aligned).
     fn build_vendor_v4(
-        ramdisks: &[(String, Vec<u8>)],
+        ramdisks: &[(String, Vec<u8>, u32)],
         dtb: &[u8],
         bootconfig: &[u8],
     ) -> Vec<u8> {
-        // Layout guessed from BootImgHdrVndV3 SIZE grouping; test is
-        // conditional on BootImg::parse accepting it.
+        use crate::bootimg::{BootImgHdrVndV4, VendorRamdiskTableEntryV4};
         let page = 2048usize;
-        // This vendor v4 header is 2116 bytes, so one 2048-byte page is not
-        // enough for the table fields at offsets 2100..2116. The ramdisk starts
-        // after the complete page-aligned header allocation.
-        let header_size = 2116usize;
-        let mut img = vec![0u8; align_up(header_size, page)];
-        img[0..8].copy_from_slice(b"VENDOR_B");
-        put32(&mut img, 8, 4); // header_version
-        put32(&mut img, 12, page as u32); // page_size
-        put32(&mut img, 16, dtb.len() as u32); // dtb_size
-        put64(&mut img, 20, 0x11f00000); // dtb_addr
-        put64(&mut img, 28, 0x10000100); // tags_addr
-        // name at 36 (16 bytes, zero)
-        let cmd = b"vendor cmdline";
-        img[52..52 + cmd.len()].copy_from_slice(cmd);
 
-        // ramdisk blob + table
         let mut blob: Vec<u8> = Vec::new();
         let mut table: Vec<u8> = Vec::new();
         let mut offset: u32 = 0;
-        for (name, data) in ramdisks {
-            let mut entry = vec![0u8; 108];
-            put32(&mut entry, 0, data.len() as u32);
-            put32(&mut entry, 4, offset);
-            put32(&mut entry, 8, 1); // platform
-            let nb = name.as_bytes();
-            entry[12..12 + nb.len()].copy_from_slice(nb);
-            table.extend_from_slice(&entry);
+        for (name, data, ty) in ramdisks {
+            let mut entry = VendorRamdiskTableEntryV4::default();
+            entry.ramdisk_size = data.len() as u32;
+            entry.ramdisk_offset = offset;
+            entry.ramdisk_type = *ty;
+            crate::bootimg::set_fixed(&mut entry.ramdisk_name, name);
+            entry.board_id[0] = 0x11223344;
+            table.extend_from_slice(&entry.to_bytes());
             blob.extend_from_slice(data);
             offset += data.len() as u32;
         }
-        let table_size = table.len() as u32;
-        // after cmdline (52+2048=2100)
-        put32(&mut img, 2100, ramdisks.len() as u32);
-        put32(&mut img, 2104, 108);
-        put32(&mut img, 2108, table_size);
-        put32(&mut img, 2112, bootconfig.len() as u32); // bootconfig_size (v4)
 
+        let mut h = BootImgHdrVndV4::default();
+        h.v3.page_size = page as u32;
+        h.v3.kernel_addr = 0x10008000;
+        h.v3.ramdisk_addr = 0x11000000;
+        h.v3.ramdisk_size = blob.len() as u32;
+        h.v3.dtb_size = dtb.len() as u32;
+        h.v3.dtb_addr = 0x11f00000;
+        h.v3.tags_addr = 0x10000100;
+        crate::bootimg::set_fixed(&mut h.v3.cmdline[..512], "vendor cmdline");
+        crate::bootimg::set_fixed(&mut h.v3.name, "vendorboot");
+        h.vendor_ramdisk_table_size = table.len() as u32;
+        h.vendor_ramdisk_table_entry_num = ramdisks.len() as u32;
+        h.vendor_ramdisk_table_entry_size = VendorRamdiskTableEntryV4::SIZE as u32;
+        h.bootconfig_size = bootconfig.len() as u32;
+
+        let mut img = h.to_bytes();
+        pad_to(&mut img, page);
         img.extend_from_slice(&blob);
         pad_to(&mut img, page);
         img.extend_from_slice(dtb);
@@ -820,6 +842,35 @@ mod tests {
         pad_to(&mut img, page);
         img.extend_from_slice(bootconfig);
         pad_to(&mut img, page);
+        img
+    }
+
+    /// AOSP mkbootimg boot v4 layout: header (4096) | kernel (4096) |
+    /// ramdisk (4096) | signature (4096, only when present).
+    fn build_boot_v4(kernel_raw: &[u8], ramdisk_raw: &[u8], signature: &[u8]) -> Vec<u8> {
+        use crate::bootimg::BootImgHdrV4;
+        let page = 4096usize;
+        let mut h = BootImgHdrV4::default();
+        h.v3.kernel_size = kernel_raw.len() as u32;
+        h.v3.ramdisk_size = ramdisk_raw.len() as u32;
+        h.v3.os_version = crate::bootimg::encode_os_version(13, 0, 0, 2024, 1);
+        h.signature_size = signature.len() as u32;
+        crate::bootimg::set_fixed(&mut h.v3.cmdline[..512], "boot v4 cmdline");
+        crate::bootimg::set_fixed(
+            &mut h.v3.cmdline[512..],
+            "androidboot.test=1",
+        );
+
+        let mut img = h.to_bytes();
+        pad_to(&mut img, page);
+        img.extend_from_slice(kernel_raw);
+        pad_to(&mut img, page);
+        img.extend_from_slice(ramdisk_raw);
+        pad_to(&mut img, page);
+        if !signature.is_empty() {
+            img.extend_from_slice(signature);
+            pad_to(&mut img, page);
+        }
         img
     }
 
@@ -900,33 +951,153 @@ mod tests {
     }
 
     #[test]
+    fn boot_v4_unpack_repack_byte_identical_all_formats() {
+        // The ramdisk must be recompressed with the same format it was
+        // unpacked with; with no changes the image is byte-identical.
+        let formats = [
+            Format::Gzip,
+            Format::Lz4Legacy,
+            Format::Lz4,
+            Format::Xz,
+            Format::Lzma,
+            Format::Zstd,
+            Format::Bzip2,
+        ];
+        for fmt in formats {
+            let dir = tempfile::tempdir().unwrap();
+            let kernel_plain: Vec<u8> = b"V4KERNEL-".repeat(300);
+            let kernel_gz = crate::compress::compress(Format::Gzip, &kernel_plain).unwrap();
+            let ramdisk_cpio = make_cpio(&[
+                ("init", b"#!/bin/sh\necho v4\n"),
+                ("test.txt", b"hello v4 ramdisk"),
+            ]);
+            let ramdisk_comp = crate::compress::compress(fmt, &ramdisk_cpio).unwrap();
+            let signature: Vec<u8> = (0..64u32).map(|i| 0xC0u8.wrapping_add(i as u8)).collect();
+            let img = build_boot_v4(&kernel_gz, &ramdisk_comp, &signature);
+            let src = dir.path().join("boot.img");
+            fs::write(&src, &img).unwrap();
+
+            let parsed = BootImg::parse(img.clone()).unwrap();
+            assert_eq!(parsed.hdr.header_version(), 4, "{fmt:?}");
+            assert_eq!(parsed.r_fmt, Some(fmt), "{fmt:?} detected format");
+            assert_eq!(parsed.signature(), signature.as_slice());
+
+            let out_root = dir.path().join("out");
+            let rc =
+                crate::bootimg::unpack::unpack_boot(&src, Some(&out_root), false).unwrap();
+            assert_eq!(rc, 0);
+            let unpacked = out_root.join("boot");
+            assert_eq!(
+                fs::read(unpacked.join("ramdisk").join("test.txt")).unwrap(),
+                b"hello v4 ramdisk"
+            );
+
+            let repacked = dir.path().join("repacked.img");
+            repack_boot(&src, &repacked, false, Some(&unpacked)).unwrap();
+            let data = fs::read(&repacked).unwrap();
+            assert_eq!(data, img, "{fmt:?} v4 unpack->repack not byte-identical");
+
+            let parsed2 = BootImg::parse(data).unwrap();
+            assert_eq!(parsed2.r_fmt, Some(fmt), "{fmt:?} repacked format");
+            assert_eq!(parsed2.hdr.signature_size(), signature.len() as u32);
+            assert_eq!(parsed2.signature(), signature.as_slice());
+        }
+    }
+
+    #[test]
+    fn boot_v4_modified_ramdisk_keeps_original_format() {
+        for fmt in [Format::Gzip, Format::Lz4Legacy, Format::Xz, Format::Zstd] {
+            let dir = tempfile::tempdir().unwrap();
+            let kernel = b"KERNEL-v4-plain".repeat(100);
+            let ramdisk_cpio = make_cpio(&[("test.txt", b"before")]);
+            let ramdisk_comp = crate::compress::compress(fmt, &ramdisk_cpio).unwrap();
+            let img = build_boot_v4(&kernel, &ramdisk_comp, &[]);
+            let src = dir.path().join("boot.img");
+            fs::write(&src, &img).unwrap();
+
+            let out_root = dir.path().join("out");
+            crate::bootimg::unpack::unpack_boot(&src, Some(&out_root), false).unwrap();
+            let unpacked = out_root.join("boot");
+            fs::write(
+                unpacked.join("ramdisk").join("test.txt"),
+                b"after-modification",
+            )
+            .unwrap();
+
+            let repacked = dir.path().join("repacked.img");
+            repack_boot(&src, &repacked, false, Some(&unpacked)).unwrap();
+            let parsed = BootImg::parse(fs::read(&repacked).unwrap()).unwrap();
+            assert_eq!(parsed.r_fmt, Some(fmt), "{fmt:?} format changed");
+            let dec = crate::compress::decompress(fmt, parsed.ramdisk()).unwrap();
+            let cp = Cpio::load_bytes(&dec).unwrap();
+            assert_eq!(
+                cp.entries.get("test.txt").unwrap().data,
+                b"after-modification"
+            );
+        }
+    }
+
+    #[test]
     fn unpack_repack_vendor_v4() {
         let dir = tempfile::tempdir().unwrap();
         let cpio1 = make_cpio(&[("init1", b"one")]);
         let cpio2 = make_cpio(&[("init2", b"two")]);
-        let rd1 = crate::compress::compress(Format::Lz4Legacy, &cpio1).unwrap();
+        // Mixed per-entry formats: each entry must keep its own format.
+        let rd1 = crate::compress::compress(Format::Gzip, &cpio1).unwrap();
         let rd2 = crate::compress::compress(Format::Lz4Legacy, &cpio2).unwrap();
         let dtb: Vec<u8> = (0..32u32).map(|i| 0xA0u8.wrapping_add(i as u8)).collect();
         let bootconfig = b"androidboot.test=1\n";
         let img = build_vendor_v4(
             &[
-                ("ramdisk1".to_string(), rd1),
-                ("ramdisk2".to_string(), rd2),
+                (
+                    "platform_rd".to_string(),
+                    rd1.clone(),
+                    crate::bootimg::VENDOR_RAMDISK_TYPE_PLATFORM,
+                ),
+                (
+                    "dlkm_rd".to_string(),
+                    rd2.clone(),
+                    crate::bootimg::VENDOR_RAMDISK_TYPE_DLKM,
+                ),
             ],
             &dtb,
             bootconfig,
         );
-        // Conditional: only proceed if our guessed vendor layout parses.
-        let parsed = match BootImg::parse(img.clone()) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        if !parsed.hdr.is_vendor() || parsed.hdr.header_version() != 4 {
-            return;
-        }
-        if parsed.hdr.vendor_ramdisk_table_entry_num() != 2 {
-            return;
-        }
+        let parsed = BootImg::parse(img.clone()).unwrap();
+        assert!(parsed.hdr.is_vendor());
+        assert_eq!(parsed.hdr.header_version(), 4);
+        assert_eq!(parsed.hdr.vendor_ramdisk_table_entry_num(), 2);
+        assert_eq!(
+            parsed.hdr.vendor_ramdisk_table_entry_size(),
+            crate::bootimg::VendorRamdiskTableEntryV4::SIZE as u32
+        );
+        assert_eq!(
+            parsed.hdr.vendor_ramdisk_table_size(),
+            (2 * crate::bootimg::VendorRamdiskTableEntryV4::SIZE) as u32
+        );
+        assert_eq!(parsed.hdr.bootconfig_size(), bootconfig.len() as u32);
+        // AOSP offsets: blob starts right after the page-aligned header,
+        // DTB after the page-aligned blob, table after the page-aligned
+        // DTB, bootconfig after the page-aligned table.
+        let page = 2048usize;
+        let blob_start = align_up(crate::bootimg::BootImgHdrVndV4::SIZE, page);
+        assert_eq!(parsed.ramdisk_range.start, blob_start);
+        assert_eq!(
+            parsed.dtb_range.start,
+            align_up(blob_start + rd1.len() + rd2.len(), page)
+        );
+        assert_eq!(
+            parsed.vendor_ramdisk_table_range.start,
+            align_up(parsed.dtb_range.start + dtb.len(), page)
+        );
+        assert_eq!(
+            parsed.bootconfig_range.start,
+            align_up(
+                parsed.vendor_ramdisk_table_range.start
+                    + 2 * crate::bootimg::VendorRamdiskTableEntryV4::SIZE,
+                page
+            )
+        );
 
         let src = dir.path().join("vendor_boot.img");
         fs::write(&src, &img).unwrap();
@@ -934,24 +1105,134 @@ mod tests {
         let rc = crate::bootimg::unpack::unpack_boot(&src, Some(&out_root), false).unwrap();
         assert_eq!(rc, 0);
         let unpacked = out_root.join("vendor_boot");
-        // vendor_ramdisk/<name>/ dirs extracted (names may be ramdisk1/2)
         let vdir = unpacked.join("vendor_ramdisk");
         assert!(vdir.is_dir());
-        let mut found = false;
-        for ent in fs::read_dir(&vdir).unwrap().flatten() {
-            if ent.path().is_dir() {
-                found = true;
-            }
-        }
-        assert!(found, "no vendor ramdisk dirs extracted");
-        assert!(unpacked.join("bootconfig").exists());
+        assert_eq!(
+            fs::read(vdir.join("platform_rd").join("init1")).unwrap(),
+            b"one"
+        );
+        assert_eq!(fs::read(vdir.join("dlkm_rd").join("init2")).unwrap(), b"two");
+        assert_eq!(fs::read(unpacked.join("bootconfig")).unwrap(), bootconfig);
+        assert_eq!(fs::read(unpacked.join("dtb")).unwrap(), dtb);
 
         let repacked = dir.path().join("vendor_repacked.img");
-        if repack_boot(&src, &repacked, false, Some(&unpacked)).is_err() {
-            return;
-        }
-        let parsed2 = BootImg::parse(fs::read(&repacked).unwrap()).unwrap();
+        repack_boot(&src, &repacked, false, Some(&unpacked)).unwrap();
+        let data = fs::read(&repacked).unwrap();
+        assert_eq!(data, img, "vendor v4 unpack->repack not byte-identical");
+
+        let parsed2 = BootImg::parse(data).unwrap();
         assert_eq!(parsed2.hdr.vendor_ramdisk_table_entry_num(), 2);
         assert_eq!(parsed2.bootconfig(), bootconfig);
+        assert_eq!(parsed2.dtb(), dtb.as_slice());
+        let entries = parsed2.vendor_ramdisk_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "platform_rd");
+        assert_eq!(entries[0].ty, crate::bootimg::VENDOR_RAMDISK_TYPE_PLATFORM);
+        assert_eq!(entries[0].size, rd1.len() as u32);
+        assert_eq!(entries[0].offset, 0);
+        assert_eq!(entries[0].board_id[0], 0x11223344);
+        assert_eq!(entries[1].name, "dlkm_rd");
+        assert_eq!(entries[1].ty, crate::bootimg::VENDOR_RAMDISK_TYPE_DLKM);
+        assert_eq!(entries[1].size, rd2.len() as u32);
+        assert_eq!(entries[1].offset, rd1.len() as u32);
+        // Per-entry formats preserved.
+        let blob = parsed2.ramdisk();
+        let e0 = &blob[entries[0].offset as usize
+            ..(entries[0].offset + entries[0].size) as usize];
+        let e1 = &blob[entries[1].offset as usize
+            ..(entries[1].offset + entries[1].size) as usize];
+        assert_eq!(check_fmt_lg(e0), Some(Format::Gzip));
+        assert_eq!(check_fmt_lg(e1), Some(Format::Lz4Legacy));
+        assert_eq!(e0, rd1.as_slice());
+        assert_eq!(e1, rd2.as_slice());
+    }
+
+    #[test]
+    fn vendor_v4_modified_entry_keeps_format_and_recomputes_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpio1 = make_cpio(&[("init1", b"one")]);
+        let cpio2 = make_cpio(&[("init2", b"two")]);
+        let rd1 = crate::compress::compress(Format::Xz, &cpio1).unwrap();
+        let rd2 = crate::compress::compress(Format::Zstd, &cpio2).unwrap();
+        let dtb: Vec<u8> = (0..32u32).map(|i| 0xA0u8.wrapping_add(i as u8)).collect();
+        let bootconfig = b"androidboot.test=1\n";
+        let img = build_vendor_v4(
+            &[
+                (
+                    "platform_rd".to_string(),
+                    rd1,
+                    crate::bootimg::VENDOR_RAMDISK_TYPE_PLATFORM,
+                ),
+                (
+                    "dlkm_rd".to_string(),
+                    rd2,
+                    crate::bootimg::VENDOR_RAMDISK_TYPE_DLKM,
+                ),
+            ],
+            &dtb,
+            bootconfig,
+        );
+        let src = dir.path().join("vendor_boot.img");
+        fs::write(&src, &img).unwrap();
+
+        let out_root = dir.path().join("vout");
+        crate::bootimg::unpack::unpack_boot(&src, Some(&out_root), false).unwrap();
+        let unpacked = out_root.join("vendor_boot");
+        // Grow the first ramdisk: second entry offset, header ramdisk_size,
+        // DTB/table/bootconfig placement must all shift accordingly, while
+        // each entry keeps its own compression format.
+        fs::write(
+            unpacked
+                .join("vendor_ramdisk")
+                .join("platform_rd")
+                .join("init1"),
+            b"one-but-much-longer-content-than-before",
+        )
+        .unwrap();
+        fs::write(
+            unpacked.join("bootconfig"),
+            b"androidboot.test=1\nandroidboot.extra=2\n",
+        )
+        .unwrap();
+
+        let repacked = dir.path().join("vendor_repacked.img");
+        repack_boot(&src, &repacked, false, Some(&unpacked)).unwrap();
+        let parsed = BootImg::parse(fs::read(&repacked).unwrap()).unwrap();
+        let entries = parsed.vendor_ramdisk_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].offset, 0);
+        assert_eq!(entries[1].offset, entries[0].size);
+        assert_eq!(
+            parsed.hdr.ramdisk_size(),
+            entries[0].size + entries[1].size
+        );
+        assert_eq!(
+            parsed.hdr.vendor_ramdisk_table_size(),
+            (2 * crate::bootimg::VendorRamdiskTableEntryV4::SIZE) as u32
+        );
+        assert_eq!(parsed.hdr.vendor_ramdisk_table_entry_num(), 2);
+        assert_eq!(
+            parsed.bootconfig(),
+            b"androidboot.test=1\nandroidboot.extra=2\n"
+        );
+        assert_eq!(
+            parsed.hdr.bootconfig_size(),
+            parsed.bootconfig().len() as u32
+        );
+        assert_eq!(parsed.dtb(), dtb.as_slice());
+
+        let blob = parsed.ramdisk();
+        let e0 = &blob[entries[0].offset as usize
+            ..(entries[0].offset + entries[0].size) as usize];
+        let e1 = &blob[entries[1].offset as usize
+            ..(entries[1].offset + entries[1].size) as usize];
+        assert_eq!(check_fmt_lg(e0), Some(Format::Xz));
+        assert_eq!(check_fmt_lg(e1), Some(Format::Zstd));
+        let dec0 = crate::compress::decompress(Format::Xz, e0).unwrap();
+        let cp0 = Cpio::load_bytes(&dec0).unwrap();
+        assert_eq!(
+            cp0.entries.get("init1").unwrap().data,
+            b"one-but-much-longer-content-than-before"
+        );
     }
 }
