@@ -4,7 +4,7 @@ Format: `## [ ] id: title` ( `[ ]` open, `[x]` done, `[!]` failed after max roun
 `files:` comma-separated paths or globs sent to Bailu as context. `check:` optional extra shell command that must pass.
 Runs top to bottom, one task per workflow run. Add tasks at the end.
 
-## [ ] cli-mkerofs: `dna mkerofs` command
+## [x] cli-mkerofs: `dna mkerofs` command
 files: crates/dna-core/src/erofs/writer.rs, crates/dna-core/src/erofs/mod.rs, crates/dna-core/src/mkerofs.rs, crates/dna-core/src/fstree.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/mkerofs.rs
 Wire the existing erofs writer (crates/dna-core/src/erofs/writer.rs) into `crates/dna-core/src/mkerofs.rs` and the CLI command `dna mkerofs`, replacing the stub. Options mirror mkfs.erofs as used by dna-tools: `-z lz4|lz4hc|lzma|deflate|zstd[,level]`, `-C <pcluster bytes>`, `--fs-config-file`, `--file-contexts`, `--mount-point`, `-T <timestamp>`, `-U <uuid>`, `-x <xattr level>`, then `<output.img> <source dir>`. Add a CLI-level test that builds a small image from a temp dir and extracts it back with the existing erofs reader, comparing contents.
 
