@@ -1,0 +1,83 @@
+name: build
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Test
+        run: cargo test --workspace --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dna-x86_64-unknown-linux-gnu
+          if-no-files-found: error
+          path: |
+            target/release/dna
+            target/release/libdna_jni.so
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Test
+        run: cargo test --workspace --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dna-x86_64-pc-windows-msvc
+          if-no-files-found: error
+          path: |
+            target/release/dna.exe
+            target/release/dna_jni.dll
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a --platform 24 build --release --locked -p dna-cli -p dna-jni
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dna-aarch64-linux-android
+          if-no-files-found: error
+          path: |
+            target/aarch64-linux-android/release/dna
+            target/aarch64-linux-android/release/libdna_jni.so
