@@ -1,0 +1,11 @@
+[package]
+name = "dna-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "dna"
+path = "src/main.rs"
+
+[dependencies]
+dna-core = { path = "../dna-core" }
