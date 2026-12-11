@@ -16,7 +16,7 @@ Add `pub mod writer;` to crates/dna-core/src/ext4/mod.rs (the writer file exists
 files: crates/dna-core/src/ext4/*.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 Pure-Rust `resize2fs` supporting `-M` (minimum size) and an explicit new size, for images produced by mke2fs/e2fsdroid (Android layout). Move blocks/inodes out of the tail if needed, fix group descriptors, bitmaps and superblock counts. New module crates/dna-core/src/ext4/resize.rs and crates/dna-cli/src/cmds/resize2fs.rs. Test: build with our writer, shrink, extract back and compare.
 
-## [ ] readme: Chinese README
+## [x] readme: Chinese README
 files: Cargo.toml, crates/dna-cli/src/main.rs, LICENSE, docs/AGENT_LOG.md
 Write README.md in Chinese: what DNA+ is (pure-Rust rewrite of DNA / dna-tools), architecture (dna-core / dna-cli / dna-jni), subcommand list with one-line usage each, build instructions (cargo, Android NDK target aarch64-linux-android), planned Android app (COUI-Kit Compose, Root and non-Root modes, Android 12+) and Slint desktop app, license GPL-3.0, the single C exception (zstd encoding via the `zstd` crate), credits: tao1996/DNA_Android, tao1996/dna-tools, ItosEO/COUI-Kit, AOSP, erofs-utils, e2fsprogs, f2fs-tools. Also note that all code was written by the Bailu model.
 
