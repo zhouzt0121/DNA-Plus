@@ -1,0 +1,60 @@
+name: bailu-agent
+
+# Autonomous loop: Bailu writes code for the next open task in tools/agent/TASKS.md,
+# the runner builds + tests, errors go back to Bailu, green results are committed to main.
+# Each successful run dispatches the next one, so the whole queue runs unattended.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "Force a specific task id (optional)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 */3 * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bailu-agent
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Bailu on next task
+        env:
+          BAILU_API_KEY: ${{ secrets.BAILU_API_KEY }}
+          TASK_ID: ${{ github.event.inputs.task_id }}
+          MAX_ROUNDS: "6"
+        run: python3 tools/agent/agent.py
+      - name: Commit
+        id: commit
+        run: |
+          git config user.name "zhouzt0121"
+          git config user.email "231966473+zhouzt0121@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          msg="$(tail -n 1 docs/AGENT_LOG.md | sed 's/^- //')"
+          git commit -m "agent: ${msg} (code by Bailu)"
+          git pull --rebase origin main
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Queue next task
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if grep -q '^## \[ \]' tools/agent/TASKS.md; then
+            gh workflow run bailu-agent.yml --ref main
+          fi
