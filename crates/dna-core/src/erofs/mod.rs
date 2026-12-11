@@ -6,6 +6,7 @@ pub mod decompress;
 pub mod extract;
 pub mod reader;
 pub mod zmap;
+pub mod zcompress;
 
 use crate::{DnaError, Result};
 

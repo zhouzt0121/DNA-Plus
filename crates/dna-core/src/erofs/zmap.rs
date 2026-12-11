@@ -75,6 +75,7 @@ pub trait ReadAt {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[derive(Default)]
 pub struct ZInode {
     pub nid: u64,
     /// Absolute byte offset of the inode.
@@ -513,9 +514,8 @@ fn get_extent_compressedlen(
 }
 
 /// Port of `z_erofs_get_extent_decompressedlen` (the FIEMAP walk).
-/// Returns the full decompressed length from `m_la`; not used to shrink
-/// the single-lcluster `m_llen` reported by [`map_blocks`].
-#[allow(dead_code)]
+/// Returns the full decompressed length from `m_la`; used by
+/// [`map_blocks_full`] to report the whole pcluster output.
 fn get_extent_decompressedlen(
     r: &dyn ReadAt,
     inode: &ZInode,
@@ -803,6 +803,54 @@ pub fn map_blocks(r: &dyn ReadAt, inode: &ZInode, info: &ZInfo, la: u64) -> Resu
     Ok(map_blocks_fo(r, inode, info, la, MapMode::Normal)?.map)
 }
 
+/// Like [`map_blocks`] but with the `EROFS_GET_BLOCKS_FIEMAP` semantics
+/// of `z_erofs_do_map_blocks`: when the extent is encoded and not
+/// `full_mapped`, `m_llen` is expanded to the full decompressed length
+/// of the pcluster (via the `z_erofs_get_extent_decompressedlen` walk)
+/// and `full_mapped` is set to true. Callers that decode a whole
+/// pcluster at once must use this; `map_blocks` keeps the kernel's
+/// non-FIEMAP single-lcluster semantics.
+pub fn map_blocks_full(
+    r: &dyn ReadAt,
+    inode: &ZInode,
+    info: &ZInfo,
+    la: u64,
+) -> Result<ZMap> {
+    if la >= inode.size {
+        // post-EOF unmapped extent
+        return Ok(ZMap {
+            m_la: inode.size,
+            m_llen: la + 1 - inode.size,
+            ..Default::default()
+        });
+    }
+    if info.fragment_inode {
+        return Ok(ZMap {
+            m_la: 0,
+            m_llen: inode.size,
+            m_pa: info.fragment_off,
+            m_algorithmformat: Z_EROFS_COMPRESSION_SHIFTED,
+            fragment: true,
+            ..Default::default()
+        });
+    }
+    if info.extents {
+        return Err(DnaError::unsupported(format!(
+            "extents map header (count {}) nid {} la {la}",
+            info.extents_count, inode.nid
+        )));
+    }
+    let out = map_blocks_fo(r, inode, info, la, MapMode::Normal)?;
+    let mut m = out.map;
+    if m.encoded && !m.full_mapped {
+        let mut rec = out.rec;
+        let full = get_extent_decompressedlen(r, inode, info, &mut rec, m.m_la)?;
+        m.m_llen = full;
+        m.full_mapped = true;
+    }
+    Ok(m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +917,21 @@ mod tests {
         assert_eq!(info.lclusterbits, 12);
         assert_eq!(info.algorithmtype, [Z_EROFS_COMPRESSION_LZ4, 0]);
         assert!(!info.fragment_inode);
+    }
+
+    #[test]
+    fn map_full_pcluster() {
+        let r = image();
+        let ino = inode();
+        let info = load_info(&r, &ino).unwrap();
+        // The pcluster containing la 1039922 decompresses to 960078 bytes;
+        // FIEMAP semantics must report the full length in one map.
+        let m = map_blocks_full(&r, &ino, &info, 1_039_922).unwrap();
+        assert_eq!(m.m_la, 1_039_922);
+        assert_eq!(m.m_llen, 960_078);
+        assert!(m.mapped && m.encoded && m.full_mapped, "{m:?}");
+        assert_eq!(m.m_pa, 307_200);
+        assert_eq!(m.m_plen, 4096);
     }
 
     #[test]

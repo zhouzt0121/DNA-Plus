@@ -77,13 +77,6 @@ pub struct Map {
     pub lcluster_size: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DecodedEntry {
-    typ: u16,
-    clusterofs: u16,
-    blkaddr: u32,
-    delta: [u16; 2],
-}
 
 pub struct ErofsReader {
     file: File,
@@ -292,105 +285,28 @@ impl ErofsReader {
     // Compressed-index loading
     // ------------------------------------------------------------------
 
-    fn load_entries(
-        &self,
-        inode: &Inode,
-        header: &crate::erofs::MapHeader,
-        tail: u64,
-        lcluster_size: u64,
-    ) -> Result<(Vec<DecodedEntry>, u64)> {
-        let n = if inode.size == 0 {
-            1usize
-        } else {
-            ((inode.size + lcluster_size - 1) / lcluster_size) as usize
-        };
-        let idx_off = tail + 8;
-        if header.compacted_2b() || inode.datalayout == crate::erofs::COMPRESSED_COMPACT {
-            // Compacted packs: NONHEAD packs are 2 B in compacted_2b
-            // mode, every other pack is 4 B. The first pack is always
-            // 4 B (a HEAD), which keeps subsequent 2 B packs aligned.
-            // Scan from the start to the target, accumulating sizes by
-            // each pack's type (erofs-utils zmap.c behaviour).
-            let mut entries = Vec::with_capacity(n);
-            let mut pos: u64 = 0;
-            for i in 0..n {
-                let word = read_exact_vec(&self.file, idx_off + pos, 4)?;
-                let pack32 = crate::erofs::rd_u32_pub(&word, 0);
-                let pack16 = (pack32 & 0xFFFF) as u16;
-                let typ = pack16 & 0x3;
-                let is_2b = header.compacted_2b()
-                    && typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD
-                    && i != 0;
-                if is_2b {
-                    let delta0 = ((pack16 >> 2) & 0x3F) as u16;
-                    let delta1 = ((pack16 >> 8) & 0xFF) as u16;
-                    entries.push(DecodedEntry {
-                        typ,
-                        clusterofs: 0,
-                        blkaddr: 0,
-                        delta: [delta0, delta1],
-                    });
-                    pos += 2;
-                } else if typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-                    let delta0 = ((pack32 >> 2) & 0x7FF) as u16;
-                    let delta1 = ((pack32 >> 13) & 0x7FF) as u16;
-                    entries.push(DecodedEntry {
-                        typ,
-                        clusterofs: 0,
-                        blkaddr: 0,
-                        delta: [delta0, delta1],
-                    });
-                    pos += 4;
-                } else {
-                    let clusterofs = ((pack32 >> 2) & 0x3FF) as u16;
-                    let blkaddr = (pack32 >> 12) & 0xFFFFF;
-                    entries.push(DecodedEntry {
-                        typ,
-                        clusterofs,
-                        blkaddr,
-                        delta: [0, 0],
-                    });
-                    pos += 4;
-                }
-            }
-            Ok((entries, pos))
-        } else {
-            // Full lcluster indexes, plus one sentinel entry.
-            let count = n + 1;
-            let bytes = read_exact_vec(&self.file, idx_off, count * 8)?;
-            let mut entries = Vec::with_capacity(count);
-            for i in 0..count {
-                let li = crate::erofs::LclusterIndex::parse(&bytes[i * 8..i * 8 + 8])?;
-                entries.push(DecodedEntry {
-                    typ: li.lcluster_type(),
-                    clusterofs: li.clusterofs,
-                    blkaddr: li.blkaddr(),
-                    delta: li.delta(),
-                });
-            }
-            Ok((entries, (count * 8) as u64))
+    fn z_inode(&self, inode: &Inode) -> crate::erofs::zmap::ZInode {
+        crate::erofs::zmap::ZInode {
+            nid: inode.nid,
+            inode_pos: inode.offset,
+            inode_isize: inode.inode_size as u32,
+            xattr_isize: inode.xattr_ibody_size() as u32,
+            datalayout: inode.datalayout,
+            size: inode.size,
+            blkszbits: self.blkszbits(),
+            sb_feature_incompat: self.sb.feature_incompat,
+            sb_packed_nid: self.packed_nid(),
         }
     }
 
-    fn packed_data_start(&self) -> Result<u64> {
-        let pnid = self.packed_nid();
-        if pnid == 0 {
-            return Err(DnaError::format("erofs: no packed inode"));
-        }
-        let pino = self.read_inode(pnid)?;
-        match pino.datalayout {
-            crate::erofs::FLAT_PLAIN => Ok((pino.raw_blkaddr as u64) << self.blkszbits()),
-            crate::erofs::FLAT_INLINE => Ok(pino.tail_offset()),
-            crate::erofs::CHUNK_BASED => {
-                let blk = self.chunk_blkaddr(&pino, 0)?;
-                if blk == crate::erofs::EROFS_NULL_ADDR {
-                    Ok(0)
-                } else {
-                    Ok((blk as u64) << self.blkszbits())
-                }
-            }
-            _ => Ok(pino.tail_offset()),
-        }
+    fn z_map(
+        &self,
+        inode: &Inode,
+        info: &crate::erofs::zmap::ZInfo,
+        logical_offset: u64,
+    ) -> Result<crate::erofs::zmap::ZMap> {
+        let zinode = self.z_inode(inode);
+        crate::erofs::zmap::map_blocks_full(self, &zinode, info, logical_offset)
     }
 
     // ------------------------------------------------------------------
@@ -498,165 +414,28 @@ impl ErofsReader {
     }
 
     fn map_compressed(&self, inode: &Inode, logical_offset: u64) -> Result<Map> {
-        let tail = inode.tail_offset();
-        let hdr_bytes = read_exact_vec(&self.file, tail, 8)?;
-        let header = crate::erofs::MapHeader::parse(&hdr_bytes)?;
-        let lcluster_size = header.cluster_size(self.blkszbits()) as u64;
-        let lcluster_size = if lcluster_size == 0 {
+        let zinode = self.z_inode(inode);
+        let info = crate::erofs::zmap::load_info(self, &zinode)?;
+        let m = crate::erofs::zmap::map_blocks(self, &zinode, &info, logical_offset)?;
+        let lcluster_size = if info.lclusterbits == 0 {
             self.block_size() as u64
         } else {
-            lcluster_size
+            1u64 << info.lclusterbits
         };
-        let n = if inode.size == 0 {
-            1usize
-        } else {
-            ((inode.size + lcluster_size - 1) / lcluster_size) as usize
-        };
-        let idx = ((logical_offset / lcluster_size) as usize).min(n - 1);
-        let (entries, index_bytes) = self.load_entries(inode, &header, tail, lcluster_size)?;
-        if idx >= entries.len() {
-            return Err(DnaError::format("erofs: lcluster index out of range"));
-        }
-        let entry = entries[idx];
-        let interlaced = header.interlaced_pcluster();
-
-        // Locate the head of this pcluster.
-        let (head_idx, head_entry) = if entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-            let mut h = None;
-            for i in (0..=idx).rev() {
-                if entries[i].typ != crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-                    h = Some(i);
-                    break;
-                }
-            }
-            let hi = h.ok_or_else(|| DnaError::format("erofs: NONHEAD without HEAD"))?;
-            (hi, entries[hi])
-        } else {
-            (idx, entry)
-        };
-
-        // Next head/plain entry after the head (sentinel included for FULL).
-        let mut next_idx: Option<usize> = None;
-        for i in (head_idx + 1)..entries.len() {
-            if entries[i].typ != crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-                next_idx = Some(i);
-                break;
-            }
-        }
-        let is_last_pcluster = next_idx.is_none()
-            || (inode.datalayout == crate::erofs::COMPRESSED_FULL
-                && next_idx == Some(entries.len() - 1)
-                && head_idx + 1 >= n);
-
-        let clusterofs_within = head_entry.clusterofs as u64 + (idx - head_idx) as u64;
-        let pcluster_la = (idx as u64)
-            .saturating_sub(clusterofs_within)
-            .saturating_mul(lcluster_size);
-        let pcluster_la = pcluster_la.min(idx as u64 * lcluster_size);
-        // Recompute precisely: head logical cluster - head.clusterofs.
-        let pcluster_la = (head_idx as u64)
-            .saturating_sub(head_entry.clusterofs as u64)
-            * lcluster_size;
-
-        let count_lclusters = match next_idx {
-            Some(ni) if ni <= n => (ni - head_idx) as u64,
-            _ => (n - head_idx) as u64,
-        };
-        let cap_llen = count_lclusters * lcluster_size;
-        let pcluster_llen = if pcluster_la < inode.size {
-            cap_llen.min(inode.size - pcluster_la)
-        } else {
-            cap_llen
-        };
-
-        // Compressed length in blocks.
-        let plen_blocks: u64 = if entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_PLAIN && !interlaced {
-            (lcluster_size / self.block_size() as u64).max(1)
-        } else if header.big_pcluster() {
-            // CBLKCNT from the first NONHEAD after the head; +1 is safe
-            // because decoders stop at out_len.
-            let mut blocks = 1u64;
-            if head_idx + 1 < entries.len()
-                && entries[head_idx + 1].typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD
-            {
-                blocks = entries[head_idx + 1].delta[1] as u64 + 1;
-            }
-            blocks.max(1)
-        } else if head_entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_HEAD1 {
-            1
-        } else if let Some(ni) = next_idx {
-            let nb = entries[ni].blkaddr as i64 - head_entry.blkaddr as i64;
-            if nb > 0 {
-                nb as u64
-            } else {
-                1
-            }
-        } else if inode.compressed_blocks > 0 {
-            // Last pcluster: remaining compressed blocks.
-            let first_blk = entries
-                .iter()
-                .find(|e| e.typ != crate::erofs::Z_EROFS_LCLUSTER_TYPE_NONHEAD)
-                .map(|e| e.blkaddr)
-                .unwrap_or(head_entry.blkaddr);
-            let off = (head_entry.blkaddr as u64).saturating_sub(first_blk as u64);
-            (inode.compressed_blocks as u64).saturating_sub(off).max(1)
-        } else {
-            1
-        };
-
-        let blksz = self.block_size() as u64;
-        let mut m_pa = if entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_PLAIN && !interlaced {
-            (entry.blkaddr as u64) << self.blkszbits()
-        } else {
-            (head_entry.blkaddr as u64) << self.blkszbits()
-        };
-        let mut m_plen = plen_blocks * blksz;
-        if entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_PLAIN && !interlaced {
-            m_plen = lcluster_size;
-        }
-        let mut encoded = !(entry.typ == crate::erofs::Z_EROFS_LCLUSTER_TYPE_PLAIN && !interlaced);
-        if interlaced {
-            encoded = true;
-        }
-        let mut fragment = false;
-
-        let whole_fragment = header.fragmentoff & crate::erofs::Z_EROFS_ADVISE_FRAGMENT_INODE != 0;
-        if header.fragment_pcluster() && (whole_fragment || is_last_pcluster) && !interlaced {
-            let frag_off = if whole_fragment {
-                0u64
-            } else {
-                (header.fragmentoff & 0x7FFF) as u64
-            };
-            if let Ok(start) = self.packed_data_start() {
-                m_pa = start + frag_off;
-                m_plen = pcluster_llen;
-                encoded = false;
-                fragment = true;
-            }
-        } else if header.inline_pcluster() && is_last_pcluster {
-            // ztailpacking: compressed data follows the index area.
-            m_pa = tail + 8 + index_bytes;
-            m_plen = blksz.max(lcluster_size);
-            encoded = true;
-        }
-
-        let zero_pad = self.sb.feature_incompat & crate::erofs::INCOMPAT_LZ4_0PADDING != 0
-            || self.sb.feature_incompat & crate::erofs::INCOMPAT_ZERO_PADDING != 0;
-
         Ok(Map {
-            m_la: idx as u64 * lcluster_size,
-            m_llen: lcluster_size,
-            m_pa,
-            m_plen,
-            m_algorithm: header.algorithmtype,
-            partial_ref: idx != head_idx,
-            encoded,
-            fragment,
-            hole: false,
-            interlaced: interlaced || zero_pad,
-            pcluster_la,
-            pcluster_llen,
-            clusterofs: clusterofs_within,
+            m_la: m.m_la,
+            m_llen: m.m_llen,
+            m_pa: m.m_pa,
+            m_plen: m.m_plen,
+            m_algorithm: m.m_algorithmformat,
+            partial_ref: m.partial_ref,
+            encoded: m.encoded,
+            fragment: m.fragment,
+            hole: !m.mapped,
+            interlaced: m.m_algorithmformat == crate::erofs::zmap::Z_EROFS_COMPRESSION_INTERLACED,
+            pcluster_la: m.m_la,
+            pcluster_llen: m.m_llen,
+            clusterofs: logical_offset.saturating_sub(m.m_la),
             lcluster_size,
         })
     }
@@ -748,68 +527,170 @@ impl ErofsReader {
     }
 
     fn read_compressed_to<W: Write>(&self, inode: &Inode, w: &mut W) -> Result<()> {
+        use crate::erofs::zmap;
+        if inode.nid != 0 && self.is_packed_inode(inode.nid) && inode.size > 0 {
+            // A fragment must not exist in the packed inode itself;
+            // packed inode is normally plain/inline/chunk, but if it
+            // were compressed, zmap below would report fragment and
+            // we must not recurse into ourselves for fragments.
+            let zinode0 = self.z_inode(inode);
+            if let Ok(info0) = zmap::load_info(self, &zinode0) {
+                if let Ok(m0) = zmap::map_blocks(self, &zinode0, &info0, 0) {
+                    if m0.fragment {
+                        return Err(DnaError::format(
+                            "erofs: fragment should not exist in the packed inode",
+                        ));
+                    }
+                }
+            }
+        }
+        let zinode = self.z_inode(inode);
+        let info = zmap::load_info(self, &zinode)?;
+        let blksz = self.block_size() as u64;
+        let zero_padding = self.sb.feature_incompat & 0x1 != 0;
         let mut pos = 0u64;
-        let mut cache_la: u64 = u64::MAX;
-        let mut cache_pa: u64 = u64::MAX;
+        let mut cache_key: Option<(u64, u64)> = None;
         let mut cache: Vec<u8> = Vec::new();
+        let mut packed_data: Option<Vec<u8>> = None;
         while pos < inode.size {
-            let map = self.map_blocks(inode, pos)?;
-            let want_total = map.m_llen.min(inode.size - map.m_la);
-            if want_total == 0 {
+            let m = self.z_map(inode, &info, pos)?;
+            if m.m_llen == 0 {
+                return Err(DnaError::format(format!(
+                    "erofs: zero-length compressed map at {pos} nid {}",
+                    inode.nid
+                )));
+            }
+            let skip = pos.saturating_sub(m.m_la);
+            let avail = m.m_llen.saturating_sub(skip);
+            let take = avail.min(inode.size - pos) as usize;
+            if take == 0 {
                 break;
             }
-            let offset_in_file = pos - map.m_la; // 0 in the normal loop
-            let copy_len = (want_total - offset_in_file) as usize;
-            if map.hole {
-                write_zeros(w, copy_len)?;
-            } else if !map.encoded {
-                // Plain or fragment pcluster: raw bytes.
-                let within_pcluster = (pos - map.pcluster_la) as usize;
-                let src = if map.fragment {
-                    map.m_pa + within_pcluster as u64
-                } else if map.m_la == map.pcluster_la {
-                    map.m_pa + within_pcluster as u64
-                } else {
-                    map.m_pa + (pos - map.m_la) as u64
-                };
-                let data = read_exact_vec(&self.file, src, copy_len)?;
-                w.write_all(&data).map_err(DnaError::Io)?;
-            } else {
-                // Encoded pcluster: decompress once, cache the last one.
-                if !(cache_la == map.pcluster_la && cache_pa == map.m_pa) {
-                    let plen = map.m_plen as usize;
-                    let mut input = read_exact_vec(&self.file, map.m_pa, plen)?;
-                    if map.interlaced {
-                        if let Some(first) = input.iter().position(|&b| b != 0) {
-                            input = input[first..].to_vec();
-                        }
-                    }
-                    let out_len = map.pcluster_llen as usize;
-                    let partial = map.partial_ref || pos + copy_len as u64 >= inode.size;
-                    cache = crate::erofs::decompress::decompress_with_dict(
-                        map.m_algorithm,
-                        &input,
-                        out_len,
-                        partial,
-                        self.lzma_dict_size(),
-                    )?;
-                    cache_la = map.pcluster_la;
-                    cache_pa = map.m_pa;
-                }
-                let within = (pos - map.pcluster_la) as usize;
-                if within >= cache.len() {
+            if !m.mapped {
+                write_zeros(w, take)?;
+            } else if m.fragment {
+                if self.is_packed_inode(inode.nid) {
                     return Err(DnaError::format(
-                        "erofs: decompressed pcluster shorter than expected",
+                        "erofs: fragment should not exist in the packed inode",
                     ));
                 }
-                let end = (within + copy_len).min(cache.len());
-                w.write_all(&cache[within..end]).map_err(DnaError::Io)?;
-                if end - within < copy_len {
-                    write_zeros(w, copy_len - (end - within))?;
+                if packed_data.is_none() {
+                    let pnid = self.packed_nid();
+                    if pnid == 0 {
+                        return Err(DnaError::format("erofs: fragment without packed inode"));
+                    }
+                    let pino = self.read_inode(pnid)?;
+                    packed_data = Some(self.read_all(&pino)?);
+                }
+                let packed = packed_data.as_ref().unwrap();
+                let off = (info.fragment_off + skip) as usize;
+                if off >= packed.len() {
+                    write_zeros(w, take)?;
+                } else {
+                    let end = (off + take).min(packed.len());
+                    w.write_all(&packed[off..end]).map_err(DnaError::Io)?;
+                    if end - off < take {
+                        write_zeros(w, take - (end - off))?;
+                    }
+                }
+            } else {
+                let key = (m.m_pa, m.m_la);
+                if cache_key != Some(key) {
+                    let plen = m.m_plen as usize;
+                    let mut input = if plen == 0 {
+                        Vec::new()
+                    } else {
+                        read_exact_vec(&self.file, m.m_pa, plen)?
+                    };
+                    // Tolerate short/truncated reads padded by read_exact_vec.
+                    if input.len() < plen {
+                        input.resize(plen, 0);
+                    }
+                    let alg = m.m_algorithmformat;
+                    let out_len = m.m_llen as usize;
+                    if alg == zmap::Z_EROFS_COMPRESSION_SHIFTED {
+                        input.truncate(out_len);
+                        cache = input;
+                    } else if alg == zmap::Z_EROFS_COMPRESSION_INTERLACED {
+                        if m.m_plen != blksz && !(m.m_plen > 0 && m.m_plen % blksz == 0) {
+                            // Reference requires inputsize == blksiz for
+                            // the single-block case; still handle the
+                            // general block-wise rotation below.
+                        }
+                        if out_len > input.len() && !input.is_empty() {
+                            // decodedlength may be < inputsize; rotation
+                            // is within a whole block.
+                        }
+                        let mut out = vec![0u8; out_len];
+                        // interlaced_offset = blkoff(m_la); decodedskip = 0
+                        // for the full-pcluster decode cached here.
+                        let blkoff = (m.m_la % blksz) as usize;
+                        let mut done = 0usize;
+                        while done < out_len {
+                            let block_start = done / blksz as usize * blksz as usize;
+                            let in_block_off = if block_start == 0 { blkoff } else { 0 };
+                            let count = (out_len - done).min(blksz as usize);
+                            let skip_in_block = (in_block_off + (done - block_start))
+                                % blksz as usize;
+                            let rightpart = (blksz as usize - skip_in_block).min(count);
+                            let src = block_start + skip_in_block;
+                            if src + rightpart <= input.len() {
+                                out[done..done + rightpart]
+                                    .copy_from_slice(&input[src..src + rightpart]);
+                            }
+                            let rest = count - rightpart;
+                            if rest > 0 {
+                                let src2 = block_start;
+                                if src2 + rest <= input.len() {
+                                    out[done + rightpart..done + count]
+                                        .copy_from_slice(&input[src2..src2 + rest]);
+                                }
+                            }
+                            done += count;
+                        }
+                        cache = out;
+                    } else {
+                        let mut inp: &[u8] = &input;
+                        if zero_padding {
+                            if let Some(first) = inp.iter().position(|&b| b != 0) {
+                                inp = &inp[first..];
+                            } else if !inp.is_empty() {
+                                inp = &[];
+                            }
+                        }
+                        // map_blocks_full reports the whole pcluster output,
+                        // so only a partial reference needs the tail-tolerant
+                        // decoder path.
+                        let partial = m.partial_ref;
+                        cache = crate::erofs::decompress::decompress_with_dict(
+                            alg,
+                            inp,
+                            out_len,
+                            partial,
+                            self.lzma_dict_size(),
+                        )?;
+                    }
+                    cache_key = Some(key);
+                }
+                let s = skip as usize;
+                if s >= cache.len() {
+                    if s == 0 && cache.is_empty() {
+                        write_zeros(w, take)?;
+                    } else {
+                        return Err(DnaError::format(
+                            "erofs: decompressed pcluster shorter than expected",
+                        ));
+                    }
+                } else {
+                    let end = (s + take).min(cache.len());
+                    w.write_all(&cache[s..end]).map_err(DnaError::Io)?;
+                    if end - s < take {
+                        write_zeros(w, take - (end - s))?;
+                    }
                 }
             }
-            pos += map.m_llen;
-            if map.m_llen == 0 {
+            pos = m.m_la + m.m_llen;
+            if pos <= skip + (m.m_la) && m.m_llen == 0 {
                 break;
             }
         }
@@ -1042,6 +923,19 @@ impl ErofsReader {
             }
         }
         (label, caps)
+    }
+}
+
+impl crate::erofs::zmap::ReadAt for ErofsReader {
+    fn read_at(&self, off: u64, len: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        let n = read_up_to(&self.file, off, &mut buf)?;
+        if n < len {
+            return Err(DnaError::format(format!(
+                "erofs: short read at offset {off}: wanted {len} bytes, got {n}"
+            )));
+        }
+        Ok(buf)
     }
 }
 
