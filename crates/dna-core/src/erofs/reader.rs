@@ -566,9 +566,7 @@ impl ErofsReader {
             if take == 0 {
                 break;
             }
-            if !m.mapped {
-                write_zeros(w, take)?;
-            } else if m.fragment {
+            if m.fragment {
                 if self.is_packed_inode(inode.nid) {
                     return Err(DnaError::format(
                         "erofs: fragment should not exist in the packed inode",
@@ -593,6 +591,8 @@ impl ErofsReader {
                         write_zeros(w, take - (end - off))?;
                     }
                 }
+            } else if !m.mapped {
+                write_zeros(w, take)?;
             } else {
                 let key = (m.m_pa, m.m_la);
                 if cache_key != Some(key) {

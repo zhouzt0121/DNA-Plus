@@ -31,12 +31,17 @@ pub const SB_CHKSUM: u32 = 0x0000_0001;
 pub const SB_AVAILABLE_COMPR_ALGS: u32 = 0x0000_0002;
 
 /// feature_incompat bits
-pub const INCOMPAT_COMPR_CFGS: u32 = 0x0000_0001;
+pub const INCOMPAT_ZERO_PADDING: u32 = 0x0000_0001;
+pub const INCOMPAT_LZ4_0PADDING: u32 = 0x0000_0001;
+pub const INCOMPAT_COMPR_CFGS: u32 = 0x0000_0002;
 pub const INCOMPAT_BIG_PCLUSTER: u32 = 0x0000_0002;
 pub const INCOMPAT_CHUNKED_FILE: u32 = 0x0000_0004;
-pub const INCOMPAT_ZERO_PADDING: u32 = 0x0000_0008;
-pub const INCOMPAT_LZ4_0PADDING: u32 = 0x0000_0010;
-pub const INCOMPAT_DIR_AGGRESSIVE: u32 = 0x0000_0020;
+pub const INCOMPAT_DEVICE_TABLE: u32 = 0x0000_0008;
+pub const INCOMPAT_COMPR_HEAD2: u32 = 0x0000_0008;
+pub const INCOMPAT_ZTAILPACKING: u32 = 0x0000_0010;
+pub const INCOMPAT_FRAGMENTS: u32 = 0x0000_0020;
+pub const INCOMPAT_DEDUPE: u32 = 0x0000_0020;
+pub const INCOMPAT_XATTR_PREFIXES: u32 = 0x0000_0040;
 
 /// inode format: bit0 version (0 compact, 1 extended), bits1..3 data layout
 pub const EROFS_INODE_VERSION_BIT: u8 = 0x01;
@@ -217,7 +222,7 @@ pub struct SuperBlock {
     pub blkszbits: u8,
     pub extslots: u8,
     pub root_nid: u16,
-    pub inos: u16,
+    pub inos: u64,
     pub build_time: u64,
     pub build_time_nsec: u32,
     pub blocks: u32,
@@ -230,12 +235,12 @@ pub struct SuperBlock {
     pub u: u16,
     pub extra_devices: u16,
     pub devt_slotoff: u16,
-    pub dirblkbits: u16,
-    pub xattr_prefix_count: u16,
+    pub dirblkbits: u8,
+    pub xattr_prefix_count: u8,
     pub xattr_prefix_start: u32,
-    pub packed_nid: u32,
-    pub xattr_filter_reserved: u32,
-    pub reserved: [u8; 20],
+    pub packed_nid: u64,
+    pub xattr_filter_reserved: u8,
+    pub reserved: [u8; 23],
 }
 
 impl Default for SuperBlock {
@@ -264,7 +269,7 @@ impl Default for SuperBlock {
             xattr_prefix_start: 0,
             packed_nid: 0,
             xattr_filter_reserved: 0,
-            reserved: [0; 20],
+            reserved: [0; 23],
         }
     }
 }
@@ -277,7 +282,7 @@ impl SuperBlock {
         self.feature_incompat & INCOMPAT_COMPR_CFGS != 0
     }
     pub fn has_fragments(&self) -> bool {
-        self.feature_incompat & INCOMPAT_BIG_PCLUSTER != 0 || self.packed_nid > 0
+        self.feature_incompat & INCOMPAT_FRAGMENTS != 0 || self.packed_nid > 0
     }
     pub fn block_size(&self) -> u32 {
         1u32 << self.blkszbits
@@ -297,16 +302,18 @@ impl SuperBlock {
                 "erofs: bad superblock magic {magic:#010x}"
             )));
         }
-        // On-disk layout (evidence mkfs.erofs 1.7.1): build_time is
-        // 8-byte aligned at 24 (6 pad bytes after inos), uuid at 48,
+        // On-disk layout (erofs_fs.h struct erofs_super_block, 128 bytes):
+        // inos le64 at 16, build_time le64 at 24, uuid at 48,
         // volume_name at 64, feature_incompat at 80, u at 84,
-        // xattr_prefix_start at 96, packed_nid at 100, reserved 108..128.
+        // dirblkbits u8 at 90, xattr_prefix_count u8 at 91,
+        // xattr_prefix_start le32 at 92, packed_nid le64 at 96,
+        // xattr_filter_reserved u8 at 104, reserved 105..128.
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&b[48..64]);
         let mut volume_name = [0u8; 16];
         volume_name.copy_from_slice(&b[64..80]);
-        let mut reserved = [0u8; 20];
-        reserved.copy_from_slice(&b[108..128]);
+        let mut reserved = [0u8; 23];
+        reserved.copy_from_slice(&b[105..128]);
         Ok(SuperBlock {
             magic,
             checksum: rd_u32(b, 4),
@@ -314,7 +321,7 @@ impl SuperBlock {
             blkszbits: b[12],
             extslots: b[13],
             root_nid: rd_u16(b, 14),
-            inos: rd_u16(b, 16),
+            inos: rd_u64(b, 16),
             build_time: rd_u64(b, 24),
             build_time_nsec: rd_u32(b, 32),
             blocks: rd_u32(b, 36),
@@ -326,11 +333,11 @@ impl SuperBlock {
             u: rd_u16(b, 84),
             extra_devices: rd_u16(b, 86),
             devt_slotoff: rd_u16(b, 88),
-            dirblkbits: rd_u16(b, 90),
-            xattr_prefix_count: rd_u16(b, 92),
-            xattr_prefix_start: rd_u32(b, 96),
-            packed_nid: rd_u32(b, 100),
-            xattr_filter_reserved: rd_u32(b, 104),
+            dirblkbits: b[90],
+            xattr_prefix_count: b[91],
+            xattr_prefix_start: rd_u32(b, 92),
+            packed_nid: rd_u64(b, 96),
+            xattr_filter_reserved: b[104],
             reserved,
         })
     }
@@ -343,7 +350,7 @@ impl SuperBlock {
         b[12] = self.blkszbits;
         b[13] = self.extslots;
         wr_u16(&mut b, 14, self.root_nid);
-        wr_u16(&mut b, 16, self.inos);
+        wr_u64(&mut b, 16, self.inos);
         wr_u64(&mut b, 24, self.build_time);
         wr_u32(&mut b, 32, self.build_time_nsec);
         wr_u32(&mut b, 36, self.blocks);
@@ -355,12 +362,12 @@ impl SuperBlock {
         wr_u16(&mut b, 84, self.u);
         wr_u16(&mut b, 86, self.extra_devices);
         wr_u16(&mut b, 88, self.devt_slotoff);
-        wr_u16(&mut b, 90, self.dirblkbits);
-        wr_u16(&mut b, 92, self.xattr_prefix_count);
-        wr_u32(&mut b, 96, self.xattr_prefix_start);
-        wr_u32(&mut b, 100, self.packed_nid);
-        wr_u32(&mut b, 104, self.xattr_filter_reserved);
-        b[108..128].copy_from_slice(&self.reserved);
+        b[90] = self.dirblkbits;
+        b[91] = self.xattr_prefix_count;
+        wr_u32(&mut b, 92, self.xattr_prefix_start);
+        wr_u64(&mut b, 96, self.packed_nid);
+        b[104] = self.xattr_filter_reserved;
+        b[105..128].copy_from_slice(&self.reserved);
         b
     }
 }

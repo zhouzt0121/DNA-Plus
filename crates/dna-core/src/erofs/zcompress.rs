@@ -60,8 +60,8 @@ pub const LZMA_DICT_SIZE: u32 = 8 << 20;
 /// `Z_EROFS_LCLUSTER_TYPE_*` values (low two bits of `di_advise`).
 const TYPE_PLAIN: u16 = 0;
 const TYPE_HEAD1: u16 = 1;
-const TYPE_HEAD2: u16 = 2;
-const TYPE_NONHEAD: u16 = 3;
+const TYPE_NONHEAD: u16 = 2;
+const TYPE_HEAD2: u16 = 3;
 
 /// `Z_EROFS_ADVISE_BIG_PCLUSTER_1`.
 const ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
@@ -105,17 +105,17 @@ impl ZFile {
         // meta = 8-byte map header + 8 reserved bytes, then indexes.
         let mut off = 16usize;
         while off + 8 <= self.meta.len() {
-            let advise = u16::from_le_bytes([self.meta[off + 6], self.meta[off + 7]]);
+            let advise = u16::from_le_bytes([self.meta[off], self.meta[off + 1]]);
             let ty = advise & 0x3;
             if ty != TYPE_NONHEAD {
                 let cur = u32::from_le_bytes([
-                    self.meta[off + 2],
-                    self.meta[off + 3],
                     self.meta[off + 4],
                     self.meta[off + 5],
+                    self.meta[off + 6],
+                    self.meta[off + 7],
                 ]);
                 let relocated = cur.wrapping_add(base_blkaddr);
-                self.meta[off + 2..off + 6].copy_from_slice(&relocated.to_le_bytes());
+                self.meta[off + 4..off + 8].copy_from_slice(&relocated.to_le_bytes());
             }
             off += 8;
         }
@@ -182,37 +182,16 @@ fn compress_alg(alg: u8, input: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
         }
         ALG_DEFLATE => {
             let lvl = level.unwrap_or(9).clamp(0, 9);
-            let mut comp = flate2::Compress::new(flate2::Compression::new(lvl as u32), false);
-            let mut out = Vec::new();
-            let mut in_pos = 0usize;
-            loop {
-                let before_in = comp.total_in();
-                let before_out = comp.total_out();
-                out.resize(out.capacity().max(64), 0);
-                let cap = out.capacity();
-                out.resize(cap, 0);
-                let status = comp
-                    .compress_vec(
-                        &input[in_pos..],
-                        &mut out,
-                        flate2::FlushCompress::Finish,
-                    )
-                    .map_err(|e| DnaError::other(format!("deflate: {e}")))?;
-                let consumed = (comp.total_in() - before_in) as usize;
-                let produced = (comp.total_out() - before_out) as usize;
-                in_pos += consumed;
-                out.truncate(before_out as usize + produced);
-                match status {
-                    flate2::Status::StreamEnd => break,
-                    flate2::Status::Ok | flate2::Status::BufError => {
-                        if consumed == 0 && produced == 0 {
-                            // Need more output space; grow and retry.
-                            let new_cap = (cap.saturating_mul(2)).max(cap + 64);
-                            out.reserve(new_cap.saturating_sub(out.len()));
-                        }
-                    }
-                }
-            }
+            use std::io::Write;
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::with_capacity(input.len() / 2 + 64),
+                flate2::Compression::new(lvl as u32),
+            );
+            enc.write_all(input)
+                .map_err(|e| DnaError::other(format!("deflate: {e}")))?;
+            let out = enc
+                .finish()
+                .map_err(|e| DnaError::other(format!("deflate: {e}")))?;
             Ok(out)
         }
         ALG_ZSTD => {
@@ -358,22 +337,23 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     for e in &extents {
         if e.plain {
             let mut di = [0u8; 8];
-            di[0..2].copy_from_slice(&0u16.to_le_bytes()); // clusterofs
-            di[2..6].copy_from_slice(&rel_blk.to_le_bytes()); // blkaddr
-            di[6..8].copy_from_slice(&TYPE_PLAIN.to_le_bytes());
+            di[0..2].copy_from_slice(&TYPE_PLAIN.to_le_bytes()); // di_advise
+            di[2..4].copy_from_slice(&0u16.to_le_bytes()); // di_clusterofs
+            di[4..8].copy_from_slice(&rel_blk.to_le_bytes()); // di_u.blkaddr
             indexes.push(di);
         } else {
             let k = e.input_lclusters;
             // HEAD1.
             let mut di = [0u8; 8];
-            di[0..2].copy_from_slice(&0u16.to_le_bytes());
-            di[2..6].copy_from_slice(&rel_blk.to_le_bytes());
-            di[6..8].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
+            di[0..2].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
+            di[2..4].copy_from_slice(&0u16.to_le_bytes());
+            di[4..8].copy_from_slice(&rel_blk.to_le_bytes());
             indexes.push(di);
             // NONHEAD lclusters.
             for j in 1..k {
                 let mut di = [0u8; 8];
-                di[0..2].copy_from_slice(&0u16.to_le_bytes());
+                di[0..2].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
+                di[2..4].copy_from_slice(&0u16.to_le_bytes()); // clusterofs
                 let delta0: u16 = if j == 1 && big_pcluster && e.pblocks > 1 {
                     LI_D0_CBLKCNT | (e.pblocks as u16)
                 } else if j >= LI_D0_CBLKCNT as u32 {
@@ -383,9 +363,8 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
                     j as u16
                 };
                 let delta1: u16 = (k - j) as u16;
-                di[2..4].copy_from_slice(&delta0.to_le_bytes());
-                di[4..6].copy_from_slice(&delta1.to_le_bytes());
-                di[6..8].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
+                di[4..6].copy_from_slice(&delta0.to_le_bytes());
+                di[6..8].copy_from_slice(&delta1.to_le_bytes());
                 indexes.push(di);
             }
         }
@@ -395,13 +374,14 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     debug_assert_eq!(indexes.len() as u32, n_lclusters);
     debug_assert_eq!(out_data.len(), nblocks as usize * blksz);
 
-    // Map header: advise, algorithmtype, clusterbits=0, reserved/fragmentoff=0.
+    // Map header: h_fragmentoff=0, h_advise, h_algorithmtype, h_clusterbits=0,
+    // then 8 reserved zero bytes.
     let advise: u16 = if big_pcluster { ADVISE_BIG_PCLUSTER_1 } else { 0 };
     let mut meta = vec![0u8; 16];
-    meta[0..2].copy_from_slice(&advise.to_le_bytes());
-    meta[2] = o.alg & 0xf;
-    meta[3] = 0; // h_clusterbits = 0 (lcluster size == block size)
-    meta[4..8].copy_from_slice(&0u32.to_le_bytes());
+    meta[0..4].copy_from_slice(&0u32.to_le_bytes()); // h_fragmentoff
+    meta[4..6].copy_from_slice(&advise.to_le_bytes()); // h_advise
+    meta[6] = o.alg & 0xf; // h_algorithmtype (head1 alg in low nibble)
+    meta[7] = 0; // h_clusterbits = 0 (lcluster size == block size)
     // meta[8..16] reserved zero bytes.
     for di in &indexes {
         meta.extend_from_slice(di);
@@ -504,16 +484,20 @@ mod tests {
         let mut decoded: Vec<u8> = Vec::with_capacity(original.len());
         let mut la: u64 = 0;
         while la < original.len() as u64 {
-            let m = zmap::map_blocks(&reader, &inode, &info, la).unwrap();
-            if !m.mapped || m.m_llen == 0 {
-                // NONHEAD (already covered by its HEAD) or empty mapping.
-                la += BLKSZ as u64;
-                continue;
-            }
+            let m = zmap::map_blocks_full(&reader, &inode, &info, la).unwrap();
+            assert_eq!(m.m_la, la, "alg {alg} maxp {max_pcluster_blocks} la {la}");
+            assert!(m.m_llen > 0, "alg {alg} maxp {max_pcluster_blocks} empty mapping at la {la}");
             let pa = m.m_pa as usize;
             let plen = m.m_plen as usize;
             let raw = &reader.0[pa..pa + plen];
-            if m.encoded {
+            if !m.encoded
+                || m.m_algorithmformat == zmap::Z_EROFS_COMPRESSION_SHIFTED
+                || m.m_algorithmformat == zmap::Z_EROFS_COMPRESSION_INTERLACED
+            {
+                let remaining = original.len() as u64 - la;
+                let take = (m.m_llen as u64).min(remaining) as usize;
+                decoded.extend_from_slice(&raw[..take]);
+            } else {
                 // Strip leading zero padding.
                 let mut inp = raw;
                 while inp.len() > 1 && inp[0] == 0 {
@@ -529,11 +513,8 @@ mod tests {
                 .unwrap();
                 assert_eq!(out.len() as u64, m.m_llen, "alg {alg} la {la}");
                 decoded.extend_from_slice(&out);
-            } else {
-                let take = (m.m_llen as usize).min(raw.len());
-                decoded.extend_from_slice(&raw[..take]);
             }
-            la += m.m_llen.max(BLKSZ as u64);
+            la = m.m_la + m.m_llen;
         }
         assert_eq!(decoded.len(), original.len(), "alg {alg} maxp {max_pcluster_blocks}");
         assert_eq!(decoded.as_slice(), original, "alg {alg} maxp {max_pcluster_blocks}");
@@ -602,24 +583,35 @@ mod tests {
             big_pcluster: false,
         };
         // idx0 HEAD blkaddr=5, idx1 NONHEAD deltas=(1,1), idx2 PLAIN blkaddr=7
-        zf.meta[16 + 2..16 + 6].copy_from_slice(&5u32.to_le_bytes());
-        zf.meta[16 + 6..16 + 8].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
-        zf.meta[24 + 2..24 + 4].copy_from_slice(&1u16.to_le_bytes());
+        zf.meta[16..16 + 2].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
+        zf.meta[16 + 4..16 + 8].copy_from_slice(&5u32.to_le_bytes());
+        zf.meta[24..24 + 2].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
         zf.meta[24 + 4..24 + 6].copy_from_slice(&1u16.to_le_bytes());
-        zf.meta[24 + 6..24 + 8].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
-        zf.meta[32 + 2..32 + 6].copy_from_slice(&7u32.to_le_bytes());
-        zf.meta[32 + 6..32 + 8].copy_from_slice(&TYPE_PLAIN.to_le_bytes());
+        zf.meta[24 + 6..24 + 8].copy_from_slice(&1u16.to_le_bytes());
+        zf.meta[32..32 + 2].copy_from_slice(&TYPE_PLAIN.to_le_bytes());
+        zf.meta[32 + 4..32 + 8].copy_from_slice(&7u32.to_le_bytes());
         zf.relocate(100);
         let get = |off: usize| {
             u32::from_le_bytes([
-                zf.meta[off + 2],
-                zf.meta[off + 3],
                 zf.meta[off + 4],
                 zf.meta[off + 5],
+                zf.meta[off + 6],
+                zf.meta[off + 7],
             ])
         };
+        let deltas = |off: usize| {
+            u32::from_le_bytes([
+                zf.meta[off + 4],
+                zf.meta[off + 5],
+                zf.meta[off + 6],
+                zf.meta[off + 7],
+            ])
+        };
+        let _ = deltas;
         assert_eq!(get(16), 105);
-        assert_eq!(get(24), 0x0001_0001); // deltas untouched
+        // NONHEAD: delta0 at off+4..6, delta1 at off+6..8 — untouched by relocate.
+        assert_eq!(u16::from_le_bytes([zf.meta[24 + 4], zf.meta[24 + 5]]), 1);
+        assert_eq!(u16::from_le_bytes([zf.meta[24 + 6], zf.meta[24 + 7]]), 1);
         assert_eq!(get(32), 107);
     }
 
@@ -637,8 +629,8 @@ mod tests {
         // header + 8 reserved + one index per lcluster
         let nlc = round_up(data.len(), BLKSZ) / BLKSZ;
         assert_eq!(zf.meta.len(), 16 + nlc * 8);
-        assert_eq!(zf.meta[2], ALG_LZ4);
-        assert_eq!(zf.meta[3], 0);
+        assert_eq!(zf.meta[6], ALG_LZ4);
+        assert_eq!(zf.meta[7], 0);
         assert!(zf.meta[8..16].iter().all(|&b| b == 0));
         assert!(!zf.big_pcluster); // max_pcluster_blocks = 1
     }

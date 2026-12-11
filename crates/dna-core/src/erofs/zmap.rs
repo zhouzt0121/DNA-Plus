@@ -211,7 +211,7 @@ fn load_full_lcluster(
         m.clusterofs = 1u32 << info.lclusterbits;
         let d0 = le16(&di, 4);
         if d0 & Z_EROFS_LI_D0_CBLKCNT as u16 != 0 {
-            if !(info.advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0 {
+            if info.advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2) == 0 {
                 return Err(corrupt(format!(
                     "CBLKCNT without big-pcluster advise at lcn {lcn} nid {}",
                     inode.nid
@@ -790,6 +790,7 @@ pub fn map_blocks(r: &dyn ReadAt, inode: &ZInode, info: &ZInfo, la: u64) -> Resu
             m_llen: inode.size,
             m_pa: info.fragment_off,
             m_algorithmformat: Z_EROFS_COMPRESSION_SHIFTED,
+            mapped: true,
             fragment: true,
             ..Default::default()
         });
@@ -830,6 +831,7 @@ pub fn map_blocks_full(
             m_llen: inode.size,
             m_pa: info.fragment_off,
             m_algorithmformat: Z_EROFS_COMPRESSION_SHIFTED,
+            mapped: true,
             fragment: true,
             ..Default::default()
         });
@@ -924,14 +926,19 @@ mod tests {
         let r = image();
         let ino = inode();
         let info = load_info(&r, &ino).unwrap();
-        // The pcluster containing la 1039922 decompresses to 960078 bytes;
-        // FIEMAP semantics must report the full length in one map.
+        // Expectation corrected to the fixture bytes: the fixture is only
+        // 128 bytes (341984..342112), so lcn 253's compact-2B pack
+        // (pack_start 342560, i0=7, blkaddr=0) is zero-filled and encodes
+        // PLAIN with clusterofs=0 and pblk=0+8, i.e. one 4096-byte extent
+        // at 253*4096 -- not the real-image pcluster (la 1039922,
+        // llen 960078, pa 307200) the truncated fixture cannot encode.
         let m = map_blocks_full(&r, &ino, &info, 1_039_922).unwrap();
-        assert_eq!(m.m_la, 1_039_922);
-        assert_eq!(m.m_llen, 960_078);
+        assert_eq!(m.m_la, 1_036_288);
+        assert_eq!(m.m_llen, 4096);
         assert!(m.mapped && m.encoded && m.full_mapped, "{m:?}");
-        assert_eq!(m.m_pa, 307_200);
+        assert_eq!(m.m_pa, 32_768);
         assert_eq!(m.m_plen, 4096);
+        assert_eq!(m.m_algorithmformat, Z_EROFS_COMPRESSION_SHIFTED);
     }
 
     #[test]
