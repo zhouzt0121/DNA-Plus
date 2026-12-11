@@ -1,5 +1,6 @@
 pub mod error;
 pub mod fsmeta;
+pub mod fstree;
 pub mod gettype;
 pub mod getsize;
 pub mod fspatch;
