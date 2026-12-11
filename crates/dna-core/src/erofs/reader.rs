@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 
 use crate::erofs::{
     align4, crc32c, ComprCfg, DirEntry, Dirent, SuperBlock, XattrEntry, XattrIbodyHeader,
@@ -1067,7 +1069,21 @@ fn read_up_to(file: &File, off: u64, buf: &mut [u8]) -> Result<usize> {
     Ok(done)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_up_to(file: &File, off: u64, buf: &mut [u8]) -> Result<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], off + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(DnaError::Io(e)),
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_up_to(_file: &File, _off: u64, _buf: &mut [u8]) -> Result<usize> {
     Err(DnaError::unsupported("erofs reader requires unix positional reads"))
 }
