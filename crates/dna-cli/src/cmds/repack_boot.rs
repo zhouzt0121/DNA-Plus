@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 fn usage(prog: &str) {
     eprint!(
-        "usage: {} repack -i <src.img> -o <out.img> [-d <indir>] [-k]\n\
+        "usage: dna {} -i <src.img> -o <out.img> [-d <indir>] [-k]\n\
          \n\
          \x20 -i <src.img>    原始 boot 镜像路径（支持绝对路径）\n\
          \x20 -o <out.img>    输出镜像路径（支持绝对路径）\n\

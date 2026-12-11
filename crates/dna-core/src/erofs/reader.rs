@@ -869,11 +869,24 @@ impl ErofsReader {
                         block.len()
                     }
                 } else {
-                    // Last name in a block ends at the block's data
-                    // length, not at a NUL (names are not terminated).
-                    block.len()
+                    // Last name in a block is padded with NUL bytes to
+                    // the end of the block; it ends at the first NUL
+                    // (strnlen(name, maxsize - nameoff)), not at the
+                    // block length. The last block may be shorter
+                    // than the dir block size, so bound by block.len().
+                    match block[name_start..].iter().position(|&b| b == 0) {
+                        Some(p) => name_start + p,
+                        None => block.len(),
+                    }
                 };
-                let name_bytes = &block[name_start..name_end.min(block.len())];
+                let name_end = name_end.min(block.len());
+                let name_bytes = &block[name_start..name_end];
+                // Never include a NUL in a name (also bounds non-last
+                // entries whose next nameoff is bogus).
+                let name_bytes = match name_bytes.iter().position(|&b| b == 0) {
+                    Some(p) => &name_bytes[..p],
+                    None => name_bytes,
+                };
                 let name = String::from_utf8_lossy(name_bytes).into_owned();
                 if name == "." || name == ".." || name.is_empty() {
                     continue;
