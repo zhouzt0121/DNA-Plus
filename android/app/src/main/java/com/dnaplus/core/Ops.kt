@@ -222,7 +222,7 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
         } else log("> 打包完成，文件位于：$out")
     }
 
-    fun mkpld(images: List<String>) {
+    fun mkpayload(images: List<String>) {
         ensureOut()
         log("> 正在打包：payload.bin")
         val ok = exec("$dna payloadpack ${q("$out/payload.bin")} " + images.joinToString(" ") { q("$pro/$it") })
