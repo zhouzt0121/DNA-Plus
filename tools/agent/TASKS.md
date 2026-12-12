@@ -64,6 +64,6 @@ Design and implement a minimal interactive terminal mode for discovering and run
 files: crates/dna-jni/src/lib.rs, Cargo.toml, README.md
 Based on the original DNA+ goal, inspect current JNI/core capabilities and write an implementation plan for an Android app using COUI-Kit. Cover Android 12+, Root and non-Root modes, permission boundaries, JNI/API design, build setup, and test strategy. Do not claim the app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
 
-## [ ] desktop-app-plan: Define Slint desktop app architecture and milestones
+## [x] desktop-app-plan: Define Slint desktop app architecture and milestones
 files: Cargo.toml, crates/dna-cli/src/main.rs, README.md
 Inspect the current project and write an implementation plan for Windows and Linux desktop support using Slint. Cover UI/core separation, packaging, platform-specific risks, and tests. Do not claim the desktop app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
