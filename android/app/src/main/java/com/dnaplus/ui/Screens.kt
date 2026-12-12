@@ -170,20 +170,14 @@ fun ToolScreen(tool: Tool, dark: Boolean, rootMode: Boolean, runner: Runner, out
             }
         }
         Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(modifier = Modifier.weight(1f), onClick = { picker.launch(arrayOf("*/*")) }, enabled = !running) {
-                Text(text = "导入文件", kind = CouiTextKind.Button)
-            }
-            Button(modifier = Modifier.weight(1f), onClick = { inputs.clear() }, enabled = !running && inputs.isNotEmpty()) {
-                Text(text = "清空", kind = CouiTextKind.Button)
-            }
+            Button(modifier = Modifier.weight(1f), onClick = { picker.launch(arrayOf("*/*")) }, enabled = !running, text = "导入文件")
+            Button(modifier = Modifier.weight(1f), onClick = { inputs.clear() }, enabled = !running && inputs.isNotEmpty(), text = "清空")
         }
         Group(title = "手动添加路径（目录或 Root 路径）", colors = colors) {}
         var manual by remember { mutableStateOf("") }
         Field(colors, manual) { manual = it }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Button(modifier = Modifier.fillMaxWidth(), onClick = { if (manual.isNotBlank()) { inputs += manual.trim(); manual = "" } }) {
-                Text(text = "添加路径", kind = CouiTextKind.Button)
-            }
+            Button(modifier = Modifier.fillMaxWidth(), onClick = { if (manual.isNotBlank()) { inputs += manual.trim(); manual = "" } }, text = "添加路径")
         }
         Group(title = "输出目录", colors = colors) {}
         Field(colors, outPath) { outPath = it }
@@ -206,11 +200,8 @@ fun ToolScreen(tool: Tool, dark: Boolean, rootMode: Boolean, runner: Runner, out
                         }
                         exit = code; running = false
                     }
-                },
-            ) { Text(text = if (running) "运行中…" else "开始", kind = CouiTextKind.Button) }
-            Button(modifier = Modifier.weight(1f), enabled = running, onClick = { runner.cancel() }) {
-                Text(text = "取消", kind = CouiTextKind.Button)
-            }
+                }, text = if (running) "运行中…" else "开始")
+            Button(modifier = Modifier.weight(1f), enabled = running, onClick = { runner.cancel() }, text = "取消")
         }
         val status = when {
             running && progress >= 0 -> "进行中 $progress%"
