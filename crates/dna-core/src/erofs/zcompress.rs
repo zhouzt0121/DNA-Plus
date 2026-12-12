@@ -13,7 +13,12 @@
 //!   size is (essentially) monotone in `k`, so the largest fitting `k` is
 //!   found with a binary search over `k`, reusing cached compressions, and
 //!   the final choice is verified explicitly.  If no `k >= 2` works, one
-//!   PLAIN lcluster (raw block) is emitted for that block.
+//!   PLAIN lcluster (raw block) is emitted for that block.  This is the
+//!   fixed-output ("lz4_0padding" / compress-to-destSize style) packing
+//!   used by erofs-utils: each pcluster is filled with as much input as
+//!   fits the `P * blksz` output budget (see `-C <bytes>` in mkerofs,
+//!   which sets `max_pcluster_blocks = bytes / blksz`; values > 1 set
+//!   the BIG_PCLUSTER feature).
 //! * A compressed pcluster occupies exactly `ceil(csize/blksz)` blocks
 //!   (`<= P`).  With `zero_padding` the compressed bytes are right-aligned
 //!   in the pcluster (leading zeros), as EROFS `LZ4_0PADDING` /
@@ -35,10 +40,12 @@
 //!   pcluster decompresses to exactly its input length (`k*blksz`, or the
 //!   tail length for the final pcluster).
 //!
-//! Algorithms: LZ4 uses `lz4_flex::block::compress`, i.e. a raw LZ4 block
-//! with no size prefix.  LZ4HC levels are accepted in `level` but produce
-//! fast LZ4 (lz4_flex has no HC encoder); this is documented behaviour,
-//! not a silent degradation of the format.  DEFLATE is raw deflate
+//! Algorithms: LZ4 uses `lz4_flex::block::compress` (fast LZ4) when no
+//! level is given.  `ALG_LZ4HC` (and LZ4 with an explicit level, as
+//! produced by `-zlz4hc,<level>` parsing) uses the pure-Rust HC encoder
+//! in [`crate::lz4hc`] (hash chains, levels 1-12, default 9), producing
+//! a raw LZ4 block decodable by lz4_flex and by the EROFS decompressor;
+//! the on-disk algorithm id remains 0 (LZ4).  DEFLATE is raw deflate
 //! (no zlib header), ZSTD uses the `zstd` C crate for encoding only (the
 //! one allowed C exception), and LZMA is MicroLZMA (raw LZMA1 lc=3 lp=0
 //! pb=2, no end marker, first byte replaced by `!props`).
@@ -53,6 +60,8 @@ pub const ALG_LZ4: u8 = 0;
 pub const ALG_LZMA: u8 = 1;
 pub const ALG_DEFLATE: u8 = 2;
 pub const ALG_ZSTD: u8 = 3;
+/// Internal pseudo-algorithm: LZ4HC. Stored on disk as [`ALG_LZ4`].
+pub const ALG_LZ4HC: u8 = 4;
 
 /// Dictionary size stated in the superblock LZMA config by the builder.
 pub const LZMA_DICT_SIZE: u32 = 8 << 20;
@@ -61,6 +70,7 @@ pub const LZMA_DICT_SIZE: u32 = 8 << 20;
 const TYPE_PLAIN: u16 = 0;
 const TYPE_HEAD1: u16 = 1;
 const TYPE_NONHEAD: u16 = 2;
+#[allow(dead_code)]
 const TYPE_HEAD2: u16 = 3;
 
 /// `Z_EROFS_ADVISE_BIG_PCLUSTER_1`.
@@ -68,9 +78,15 @@ const ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
 /// `Z_EROFS_LI_D0_CBLKCNT`.
 const LI_D0_CBLKCNT: u16 = 1 << 11;
 
+/// Maps an internal algorithm id to the on-disk algorithm id.
+pub fn disk_alg(alg: u8) -> u8 {
+    if alg == ALG_LZ4HC { ALG_LZ4 } else { alg }
+}
+
 #[derive(Debug, Clone)]
 pub struct ZCompressOpts {
-    /// 0 LZ4, 1 LZMA (MicroLZMA), 2 DEFLATE, 3 ZSTD.
+    /// 0 LZ4, 1 LZMA (MicroLZMA), 2 DEFLATE, 3 ZSTD, 4 LZ4HC (disk: LZ4).
+    /// For ALG_LZ4, `level: Some(_)` also selects the HC encoder.
     pub alg: u8,
     pub level: Option<i32>,
     pub blkszbits: u32,
@@ -133,6 +149,7 @@ struct Extent {
     bytes: Vec<u8>,
 }
 
+#[allow(dead_code)]
 fn round_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
@@ -170,11 +187,19 @@ pub fn microlzma_encode(input: &[u8], level: u32, dict_size: u32) -> Result<Vec<
 
 fn compress_alg(alg: u8, input: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
     match alg {
+        ALG_LZ4HC => {
+            // Real LZ4HC (hash chains), level 1-12, default 9.
+            let lvl = level.unwrap_or(9);
+            Ok(crate::lz4hc::compress(input, lvl))
+        }
         ALG_LZ4 => {
-            // Raw LZ4 block, no size prefix. LZ4HC levels are accepted but
-            // produce fast LZ4 (see module docs).
-            let _ = level;
-            Ok(lz4_flex::block::compress(input))
+            // Raw LZ4 block, no size prefix. An explicit level (as
+            // parsed from `-zlz4hc,<level>`, which maps to alg LZ4)
+            // selects the HC encoder; no level means fast LZ4.
+            match level {
+                Some(lvl) => Ok(crate::lz4hc::compress(input, lvl)),
+                None => Ok(lz4_flex::block::compress(input)),
+            }
         }
         ALG_LZMA => {
             let lvl = level.unwrap_or(6).clamp(0, 9) as u32;
@@ -218,7 +243,7 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     if o.max_pcluster_blocks == 0 {
         return Err(DnaError::invalid("max_pcluster_blocks must be >= 1"));
     }
-    if o.alg > 3 {
+    if o.alg > ALG_LZ4HC {
         return Err(DnaError::invalid(format!(
             "unknown compression algorithm {}",
             o.alg
@@ -242,7 +267,7 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
         // Cache compressions per k for this position; compressed size is
         // monotone enough in k for a binary search on "fits the budget".
         let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
-        let mut get_comp = |cache: &mut HashMap<u32, Vec<u8>>, k: u32| -> Result<Vec<u8>> {
+        let get_comp = |cache: &mut HashMap<u32, Vec<u8>>, k: u32| -> Result<Vec<u8>> {
             if let Some(v) = cache.get(&k) {
                 return Ok(v.clone());
             }
@@ -331,9 +356,6 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     let mut out_data: Vec<u8> = Vec::with_capacity(nblocks as usize * blksz);
     let mut indexes: Vec<[u8; 8]> = Vec::with_capacity(n_lclusters as usize);
     let mut rel_blk: u32 = 0;
-    // Distance (in lclusters) from the current position to the next head,
-    // needed for NONHEAD delta[1]; computed from the extent list below by
-    // tracking the remaining lclusters in the current extent.
     for e in &extents {
         if e.plain {
             let mut di = [0u8; 8];
@@ -380,7 +402,7 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     let mut meta = vec![0u8; 16];
     meta[0..4].copy_from_slice(&0u32.to_le_bytes()); // h_fragmentoff
     meta[4..6].copy_from_slice(&advise.to_le_bytes()); // h_advise
-    meta[6] = o.alg & 0xf; // h_algorithmtype (head1 alg in low nibble)
+    meta[6] = disk_alg(o.alg) & 0xf; // h_algorithmtype (head1 alg in low nibble)
     meta[7] = 0; // h_clusterbits = 0 (lcluster size == block size)
     // meta[8..16] reserved zero bytes.
     for di in &indexes {
@@ -444,9 +466,14 @@ mod tests {
     }
 
     fn roundtrip(alg: u8, max_pcluster_blocks: u32, original: &[u8]) {
+        roundtrip_level(alg, None, max_pcluster_blocks, original)
+    }
+
+    fn roundtrip_level(alg: u8, level: Option<i32>, max_pcluster_blocks: u32, original: &[u8]) {
+        let dalg = disk_alg(alg);
         let opts = ZCompressOpts {
             alg,
-            level: None,
+            level,
             blkszbits: BLKSZBITS,
             max_pcluster_blocks,
             zero_padding: true,
@@ -504,7 +531,7 @@ mod tests {
                     inp = &inp[1..];
                 }
                 let out = decompress::decompress_with_dict(
-                    alg,
+                    dalg,
                     inp,
                     m.m_llen as usize,
                     false,
@@ -523,17 +550,58 @@ mod tests {
     #[test]
     fn roundtrip_all_algs() {
         let data = test_data();
-        for alg in 0..=3u8 {
-            for maxp in [1u32, 4u32] {
+        for alg in [ALG_LZ4, ALG_LZMA, ALG_DEFLATE, ALG_ZSTD, ALG_LZ4HC] {
+            for maxp in [1u32, 4u32, 16u32] {
                 roundtrip(alg, maxp, &data);
             }
         }
+        // LZ4 with an explicit level selects HC on disk as plain LZ4.
+        for maxp in [1u32, 16u32] {
+            roundtrip_level(ALG_LZ4, Some(9), maxp, &data);
+            roundtrip_level(ALG_LZ4HC, Some(12), maxp, &data);
+        }
+    }
+
+    #[test]
+    fn lz4hc_smaller_than_fast_lz4() {
+        // Compressible data where hash-chain search beats single-candidate.
+        let s: Vec<u8> = (0..200u32).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(&s);
+        for round in 0..100u32 {
+            for d in 0..8u32 {
+                data.extend_from_slice(&s[0..4]);
+                data.push(0xffu8.wrapping_sub(d as u8));
+                data.extend_from_slice(&random_bytes(20, 0x1234 ^ ((round * 8 + d) as u64).wrapping_mul(0x2545_f491)));
+            }
+            data.extend_from_slice(&s);
+            data.extend_from_slice(&round.to_le_bytes());
+            data.extend_from_slice(&[0xabu8; 12]);
+        }
+        let mk = |alg: u8, level: Option<i32>| ZCompressOpts {
+            alg,
+            level,
+            blkszbits: BLKSZBITS,
+            max_pcluster_blocks: 16,
+            zero_padding: true,
+        };
+        let fast = compress_file(&data, &mk(ALG_LZ4, None)).unwrap().unwrap();
+        let hc = compress_file(&data, &mk(ALG_LZ4HC, Some(9))).unwrap().unwrap();
+        assert!(
+            hc.nblocks < fast.nblocks || hc.data.len() < fast.data.len(),
+            "HC nblocks {} must beat fast nblocks {}",
+            hc.nblocks,
+            fast.nblocks
+        );
+        assert!(hc.big_pcluster, "16-block budget with compressible data should use big pclusters");
+        // And the HC output must roundtrip through the EROFS decompressor.
+        roundtrip(ALG_LZ4HC, 16, &data);
     }
 
     #[test]
     fn none_for_random_and_small() {
         let random = random_bytes(64 * 1024, 0xdead_beef_cafe_f00d);
-        for alg in 0..=3u8 {
+        for alg in [ALG_LZ4, ALG_LZMA, ALG_DEFLATE, ALG_ZSTD, ALG_LZ4HC] {
             for maxp in [1u32, 4u32] {
                 let opts = ZCompressOpts {
                     alg,
@@ -599,17 +667,7 @@ mod tests {
                 zf.meta[off + 7],
             ])
         };
-        let deltas = |off: usize| {
-            u32::from_le_bytes([
-                zf.meta[off + 4],
-                zf.meta[off + 5],
-                zf.meta[off + 6],
-                zf.meta[off + 7],
-            ])
-        };
-        let _ = deltas;
         assert_eq!(get(16), 105);
-        // NONHEAD: delta0 at off+4..6, delta1 at off+6..8 — untouched by relocate.
         assert_eq!(u16::from_le_bytes([zf.meta[24 + 4], zf.meta[24 + 5]]), 1);
         assert_eq!(u16::from_le_bytes([zf.meta[24 + 6], zf.meta[24 + 7]]), 1);
         assert_eq!(get(32), 107);

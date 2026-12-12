@@ -20,6 +20,7 @@ pub mod extract;
 pub mod mke2fs;
 pub mod mkerofs;
 pub mod zstdcmd;
+pub mod lz4hc;
 
 pub use error::{DnaError, Result};
 pub use plugin::{DnaPlugin, PluginManifest, PluginRegistry, PLUGIN_API_VERSION};
