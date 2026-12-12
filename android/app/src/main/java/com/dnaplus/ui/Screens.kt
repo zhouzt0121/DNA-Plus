@@ -332,8 +332,13 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
                 val l = sel.toList(); val lv = level; val d = del
                 run(title) {
                     when (key) {
-                        "simg2img" -> simg2img(l); "img2simg" -> img2simg(l); "unzst" -> zstdDecompress(l, d)
-                        "zst" -> zstdCompress(l, lv); "unzip" -> unzip(l); "mkboot" -> repackBoot(l); else -> shrink(l)
+                        "simg2img" -> simg2img(l)
+                        "img2simg" -> img2simg(l)
+                        "unzst" -> zstdDecompress(l, d)
+                        "zst" -> zstdCompress(l, lv)
+                        "unzip" -> unzip(l)
+                        "mkboot" -> repackBoot(l)
+                        else -> shrink(l)
                     }
                 }
             }) {
