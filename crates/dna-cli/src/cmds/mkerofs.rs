@@ -222,7 +222,20 @@ mod tests {
             for e in std::fs::read_dir(d).unwrap() {
                 let e = e.unwrap();
                 let p = e.path();
-                let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                // Normalize relative paths to `/`-separated keys on every
+                // platform. On Windows `to_string_lossy()` on a `Path`
+                // yields `\` separators (e.g. `sub\nested.txt`), which
+                // would not match the `/`-separated keys asserted below
+                // (`sub/nested.txt`, `sub/`). Joining the path components
+                // with `/` is a no-op equivalent on Unix and correct on
+                // Windows.
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 let ft = e.file_type().unwrap();
                 if ft.is_dir() {
                     out.insert(format!("{rel}/"), Vec::new());

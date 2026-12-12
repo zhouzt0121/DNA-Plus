@@ -28,7 +28,7 @@ repack_boot for boot v4 and vendor_boot v4 must recompress the ramdisk with the 
 files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
 Inspect the latest failed GitHub Actions build workflow run and identify the first actionable failure. Reproduce it locally where possible, fix the underlying issue without weakening tests or removing supported targets, and add or update tests if needed. Run the relevant checks, then verify the Linux, Windows, and Android arm64 build jobs. Record the root cause and verification results in docs/AGENT_LOG.md.
 
-## [ ] fix-windows-mkerofs-test: Normalize paths in mkerofs roundtrip test
+## [x] fix-windows-mkerofs-test: Normalize paths in mkerofs roundtrip test
 files: crates/dna-cli/src/cmds/mkerofs.rs
 Fix the Windows failure in `cmds::mkerofs::tests::mkerofs_roundtrip_via_cli`. Normalize relative paths in the test helper `collect()` before using them as map keys, using `/` separators on every platform. Keep the roundtrip assertions meaningful; do not weaken or remove the test. Verify the targeted test and the `dna-cli` test suite on Windows, and run the targeted test on Linux. Record the root cause and results in `docs/AGENT_LOG.md`.
 
