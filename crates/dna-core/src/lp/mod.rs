@@ -172,8 +172,6 @@ fn parse_geometry_bytes(buf: &[u8]) -> Result<Geometry> {
         return Err(DnaError::format(format!("bad geometry struct_size: {struct_size}")));
     }
     let mut tmp = buf[..struct_size].to_vec();
-    // checksum field at offset 8, zero it for verification (over 52 bytes per spec)
-    // Spec: SHA-256 of the 52-byte struct with checksum zeroed.
     let verify_len = 52usize.min(tmp.len());
     for b in &mut tmp[8..40] { *b = 0; }
     let expected = sha256(&tmp[..verify_len]);
@@ -242,7 +240,6 @@ fn parse_slot<R: Read + Seek>(r: &mut R, offset: u64, geom: &Geometry) -> Result
     }
     let mut header = vec![0u8; header_size];
     read_at(r, offset, &mut header)?;
-    // header checksum
     let stored_hdr = header[12..44].to_vec();
     for b in &mut header[12..44] { *b = 0; }
     if sha256(&header).as_slice() != stored_hdr.as_slice() {
@@ -344,8 +341,6 @@ fn parse_slot<R: Read + Seek>(r: &mut R, offset: u64, geom: &Geometry) -> Result
 pub fn read_metadata<R: Read + Seek>(r: &mut R, slot: u32) -> Result<Metadata> {
     let geom = read_geometry(r)?;
     if slot >= geom.metadata_slot_count && geom.metadata_slot_count != 0 {
-        // still try; liblp would error, but be permissive? Return format error.
-        // To match tests expecting slot within range, enforce.
         return Err(DnaError::format(format!("metadata slot out of range: {slot}")));
     }
     match parse_slot(r, primary_slot_offset(&geom, slot), &geom) {
@@ -360,7 +355,6 @@ pub fn read_metadata<R: Read + Seek>(r: &mut R, slot: u32) -> Result<Metadata> {
 }
 
 pub fn serialize_metadata(md: &Metadata) -> Result<Vec<u8>> {
-    // Build tables
     let mut tables: Vec<u8> = Vec::new();
     let p_offset = tables.len() as u32;
     for p in &md.partitions {
@@ -441,6 +435,133 @@ pub fn serialize_metadata(md: &Metadata) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decode partition attribute bits into AOSP-style names.
+pub fn partition_attributes_string(attrs: u32) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if attrs & LP_PARTITION_ATTR_READONLY != 0 {
+        parts.push("readonly");
+    }
+    if attrs & LP_PARTITION_ATTR_SLOT_SUFFIXED != 0 {
+        parts.push("slot-suffixed");
+    }
+    if attrs & LP_PARTITION_ATTR_UPDATED != 0 {
+        parts.push("updated");
+    }
+    if attrs & LP_PARTITION_ATTR_DISABLED != 0 {
+        parts.push("disabled");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub fn group_flags_string(flags: u32) -> String {
+    if flags & LP_GROUP_FLAG_SLOT_SUFFIXED != 0 {
+        "slot-suffixed".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+pub fn block_device_flags_string(flags: u32) -> String {
+    if flags & LP_BLOCK_DEVICE_FLAG_SLOT_SUFFIXED != 0 {
+        "slot-suffixed".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+/// Format metadata like AOSP `lpdump` (geometry, partitions, groups,
+/// block devices, Virtual AB flag). Slot is assumed already selected.
+pub fn format_dump(md: &Metadata) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("Slot 0:\n"));
+    s.push_str(&format!("Metadata version: {}.{}\n", md.major, md.minor));
+    s.push_str(&format!("Header flags: {}\n", md.header_flags));
+    let vab = md.header_flags & LP_HEADER_FLAG_VIRTUAL_AB_DEVICE != 0;
+    s.push_str(&format!(
+        "Virtual AB device: {} (virtual-ab: {})\n",
+        if vab { "true" } else { "false" },
+        if vab { "true" } else { "false" }
+    ));
+    s.push_str("Geometry:\n");
+    s.push_str(&format!("  Metadata max size: {}\n", md.geometry.metadata_max_size));
+    s.push_str(&format!("  Metadata slot count: {}\n", md.geometry.metadata_slot_count));
+    s.push_str(&format!("  Logical block size: {}\n", md.geometry.logical_block_size));
+    s.push_str(&format!("Partitions:\n"));
+    for (i, p) in md.partitions.iter().enumerate() {
+        let group_name = md
+            .groups
+            .get(p.group_index as usize)
+            .map(|g| g.name.as_str())
+            .unwrap_or("");
+        s.push_str(&format!("  {}:\n", p.name));
+        s.push_str(&format!("    Name: {}\n", p.name));
+        s.push_str(&format!("    Group: {}\n", group_name));
+        s.push_str(&format!("    Group index: {}\n", p.group_index));
+        s.push_str(&format!(
+            "    Attributes: {} ({})\n",
+            p.attributes,
+            partition_attributes_string(p.attributes)
+        ));
+        s.push_str(&format!("    Size: {} bytes\n", p.size_bytes(md)));
+        s.push_str(&format!("    First extent index: {}\n", p.first_extent_index));
+        s.push_str(&format!("    Number of extents: {}\n", p.num_extents));
+        s.push_str("    Extents:\n");
+        for j in 0..p.num_extents {
+            let idx = p.first_extent_index + j;
+            if let Some(e) = md.extents.get(idx as usize) {
+                let kind = if e.target_type == LP_EXTENT_LINEAR {
+                    "linear"
+                } else if e.target_type == LP_EXTENT_ZERO {
+                    "zero"
+                } else {
+                    "unknown"
+                };
+                s.push_str(&format!(
+                    "      {}: {} target_type={} start_sector={} target_data={} num_sectors={} target_source={} ({} bytes)\n",
+                    idx,
+                    kind,
+                    e.target_type,
+                    e.target_data,
+                    e.target_data,
+                    e.num_sectors,
+                    e.target_source,
+                    e.num_sectors.saturating_mul(SECTOR_SIZE)
+                ));
+            }
+        }
+        let _ = i;
+    }
+    s.push_str("Groups:\n");
+    for g in &md.groups {
+        s.push_str(&format!("  {}:\n", g.name));
+        s.push_str(&format!("    Name: {}\n", g.name));
+        s.push_str(&format!("    Flags: {} ({})\n", g.flags, group_flags_string(g.flags)));
+        s.push_str(&format!("    Maximum size: {} bytes\n", g.maximum_size));
+        s.push_str(&format!("    Max size: {}\n", g.maximum_size));
+    }
+    s.push_str("Block devices:\n");
+    for b in &md.block_devices {
+        s.push_str(&format!("  {}:\n", b.partition_name));
+        s.push_str(&format!("    Partition name: {}\n", b.partition_name));
+        s.push_str(&format!("    Size: {} bytes\n", b.size));
+        s.push_str(&format!("    First logical sector: {}\n", b.first_logical_sector));
+        s.push_str(&format!("    Alignment: {}\n", b.alignment));
+        s.push_str(&format!("    Alignment offset: {}\n", b.alignment_offset));
+        s.push_str(&format!("    Flags: {} ({})\n", b.flags, block_device_flags_string(b.flags)));
+    }
+    s
+}
+
+/// Read `slot` metadata from a seekable raw super image and format it.
+pub fn dump_metadata<R: Read + Seek>(r: &mut R, slot: u32) -> Result<String> {
+    let md = read_metadata(r, slot)?;
+    Ok(format_dump(&md))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,7 +616,6 @@ mod tests {
         let md = sample();
         let ser = serialize_metadata(&md).unwrap();
         assert!(ser.len() <= 65536);
-        // in-memory round trip via Cursor padded
         let mut buf = vec![0u8; 4096];
         buf.extend_from_slice(&serialize_geometry(&md.geometry));
         buf.extend_from_slice(&serialize_geometry(&md.geometry));
@@ -512,7 +632,6 @@ mod tests {
         assert_eq!(parsed.extents[1].target_data, 8192);
         assert_eq!(parsed.block_devices[0].partition_name, "super");
 
-        // corrupt primary header byte -> fallback to backup
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("super.img");
         write_image(&path, &md);
@@ -526,5 +645,33 @@ mod tests {
         let parsed2 = read_metadata(&mut f, 0).unwrap();
         assert_eq!(parsed2.partitions.len(), 2);
         assert_eq!(parsed2.partitions[1].name, "vendor");
+    }
+
+    #[test]
+    fn lpmake_built_super_dump_fields() {
+        // Build a super image the same way lpmake serializes it
+        // (geometry + slot metadata via serialize_*), then check
+        // that format_dump / dump_metadata expose the key fields.
+        let mut md = sample();
+        md.minor = 2;
+        md.header_flags = LP_HEADER_FLAG_VIRTUAL_AB_DEVICE;
+        md.geometry.metadata_slot_count = 3;
+        md.partitions[0].attributes =
+            LP_PARTITION_ATTR_READONLY | LP_PARTITION_ATTR_SLOT_SUFFIXED;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("super.img");
+        write_image(&path, &md);
+        let mut f = std::fs::File::open(&path).unwrap();
+        let text = dump_metadata(&mut f, 0).unwrap();
+        assert!(text.contains("system"), "dump missing partition: {text}");
+        assert!(text.contains("vendor"));
+        assert!(text.contains("main"));
+        assert!(text.contains("super"));
+        assert!(text.contains("readonly"));
+        assert!(text.contains("Virtual AB"));
+        assert!(text.contains("Metadata max size: 65536"));
+        assert!(text.contains("Metadata slot count: 3"));
+        assert!(text.contains("Logical block size: 4096"));
+        assert!(text.contains("Maximum size: 12582912"));
     }
 }

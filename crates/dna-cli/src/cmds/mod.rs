@@ -16,6 +16,9 @@ pub mod img2simg;
 pub mod simg2img;
 pub mod payload;
 pub mod payloadpack;
+pub mod packproj;
+pub mod mksuper;
+pub mod lpdump;
 
 /// All subcommand names, in the order shown by `--help`.
 /// Keep in sync with `crates/dna-jni/src/lib.rs` (`TOOLS`).
@@ -39,6 +42,9 @@ pub const TOOLS: &[&str] = &[
     "simg2img",
     "payload",
     "payloadpack",
+    "packproj",
+    "mksuper",
+    "lpdump",
 ];
 
 #[allow(dead_code)]
@@ -88,6 +94,9 @@ pub fn dispatch(args: &[String]) -> i32 {
         "simg2img" => simg2img::run(args),
         "payload" => payload::run(args),
         "payloadpack" => payloadpack::run(args),
+        "packproj" => packproj::run(args),
+        "mksuper" => mksuper::run(args),
+        "lpdump" => lpdump::run(args),
         "-h" | "--help" | "help" => {
             eprint!("{}", usage());
             0

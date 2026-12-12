@@ -82,7 +82,7 @@ files: crates/dna-core/src/erofs/zcompress.rs, crates/dna-core/src/erofs/writer.
 check: cargo test -p dna-core erofs
 User report: repacking a stock HyperOS vendor (erofs lz4hc, 763 MB) with `dna mkerofs -zlz4hc,9` gives 899 MB. Cause: zcompress uses lz4_flex fast LZ4 for lz4hc (no HC encoder). Implement a pure-Rust LZ4 HC block encoder (hash chains, levels 1-12 like reference lz4hc; level 9 default), in its own module, output must decode with lz4_flex::block::decompress and with the existing erofs decompressor; use it for -zlz4hc. Also implement mkerofs's fixed-output "lz4_0padding" packing like erofs-utils: fill each pcluster with as much input as fits (compress-to-destSize style: binary-search/greedy input length so the compressed output fits blocks*blksz), support `-C <bytes>` (max pcluster size, e.g. 65536) setting big_pcluster when > blksz. Add roundtrip tests and a size test showing HC output is smaller than fast LZ4 on compressible data. Never panic on incompressible data (store plain).
 
-## [ ] pack-cmds: Rust ports of the user's dna_pack.sh and dna_super.sh, plus lpdump
+## [x] pack-cmds: Rust ports of the user's dna_pack.sh and dna_super.sh, plus lpdump
 files: crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/packproj.rs, crates/dna-cli/src/cmds/mksuper.rs, crates/dna-cli/src/cmds/lpdump.rs, crates/dna-core/src/lp/mod.rs, crates/dna-core/src/lib.rs, README.md
 check: cargo test -p dna-core lp && cargo test -p dna-cli
 Port two shell scripts the user wrote into pure-Rust `dna` subcommands (no shelling out, no external binaries). Keep all messages in Chinese as the scripts print them.

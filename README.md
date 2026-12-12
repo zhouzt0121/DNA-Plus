@@ -16,6 +16,7 @@ DNA+ 可用于处理 Android 构建与刷机过程中常见的镜像与文件格
 - `payload.bin` 解包
 - ZIP 解压、文件类型识别、目录大小统计、`fs_config` 修补
 - zstd 等压缩格式的压缩与解压
+- 按工程目录批量打包 EROFS 分区（`packproj`）、由各分区镜像合成 `super`（`mksuper`）、打印 LP 元数据（`lpdump`）
 
 ## 架构
 
@@ -72,8 +73,13 @@ DNA+ 是纯 Rust 项目，**唯一的例外是 zstd 编码**：压缩（编码�
 | `img2simg` | raw 转 sparse | `dna img2simg <raw.img> <sparse.img>` |
 | `simg2img` | sparse 转 raw | `dna simg2img <sparse.img> <raw.img>` |
 | `payload` | 解包 payload.bin | `dna payload <payload.bin> [out_dir]` |
+| `packproj` | 按工程目录批量打包 EROFS 分区 | `dna packproj <proj_dir> [--out <dir>] [-z lz4hc,9] [-C 65536] [-T 1230768000] [--no-backup] [part...]` |
+| `mksuper` | 由各分区镜像合成 super | `dna mksuper <img_dir> [-o <out>] [--size 13421772800] [--group qti_dynamic_partitions] [--parts "odm product system system_dlkm system_ext vendor vendor_dlkm"] [--readonly] [--sparse] [--backup]` |
+| `lpdump` | 打印 super 的 LP 元数据 | `dna lpdump <super.img>` |
 
 其中 `resize2fs -M` 表示将 ext4 镜像缩小至最小可用大小。
+
+`packproj` 以工程目录中 `config/<name>_fs_config`、`<name>_file_contexts`、`<name>_info` 与已解包目录 `<name>/` 为输入，逐个用内置 mkerofs 生成 EROFS 镜像，旧镜像默认备份为 `.img.bak`；`mksuper` 将目录中各 `<part>.img`/`<part>_a.img`（sparse 自动原地转 raw）合成为带虚拟 A/B 的 `super.img`，并在生成后自动运行 `lpdump` 校验；`lpdump` 支持 raw 与 sparse 输入，输出几何、分区、分组与块设备信息。
 
 ## 构建
 
