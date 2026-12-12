@@ -82,7 +82,7 @@ files: crates/dna-desktop/src/*.rs, crates/dna-desktop/ui/*.slint, crates/dna-de
 check: cargo build -p dna-desktop
 Implement the 打包, 工具 and 设置 pages from desktop-skeleton, each calling dna-core through the existing job runner with log + progress. 设置: output directory, theme (follow system/light/dark), language (zh/en). Persist settings to a TOML file in the platform config dir (dirs crate). Add the dna-desktop binary to the linux and windows jobs in .github/workflows/build.yml (build + upload artifact).
 
-## [ ] android-skeleton: Android app skeleton (COUI-Kit, Root/non-Root)
+## [x] android-skeleton: Android app skeleton (COUI-Kit, Root/non-Root) — reassigned: the Android app (android/) is written by Hark, not Bailu; do not edit android/
 files: crates/dna-jni/src/lib.rs, README.md
 check: cd android && gradle -q assembleDebug --no-daemon
 Create android/ Gradle project (Kotlin DSL, Kotlin + Jetpack Compose, minSdk 31, targetSdk 35, package com.dnaplus). UI uses COUI-Kit (https://github.com/ItosEO/COUI-Kit): depend on it through JitPack if it is published there, otherwise use Material3 with a COUI-like theme and leave a clear TODO. Screens: 首页 (mode badge Root / 非 Root, recent jobs), 解包, 打包, 工具, 设置. Root mode via libsu (com.github.topjohnwu.libsu) runs the bundled `dna` binary as root for partition dumps; non-Root mode works on files picked with SAF (copy into app storage, run through JNI). Load libdna_jni.so from jniLibs (built in CI, not committed) and guard with a friendly error when missing. Add a workflow .github/workflows/android.yml that builds the Rust libs with cargo-ndk into android/app/src/main/jniLibs and then runs `gradle assembleDebug`, uploading the APK.
