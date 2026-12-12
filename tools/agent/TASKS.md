@@ -23,6 +23,47 @@ Write README.md in Chinese: what DNA+ is (pure-Rust rewrite of DNA / dna-tools),
 ## [x] bootv4: boot v4 / vendor_boot v4 repack fidelity
 files: crates/dna-core/src/bootimg/*.rs, crates/dna-core/src/bootimg.rs, crates/dna-core/src/cpio.rs, crates/dna-core/src/compress.rs
 repack_boot for boot v4 and vendor_boot v4 must recompress the ramdisk with the same format as the original (detect gzip/lz4-legacy/lz4-frame/xz/lzma/zstd on unpack, store it, reuse on repack) and compute the vendor ramdisk table / bootconfig offsets exactly like AOSP mkbootimg. Add unit tests with synthetic v4 images round-tripped unpack→repack byte-identical when nothing changed.
+
 ## [ ] ci-build: Investigate and fix the latest build workflow failure
 files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
 Inspect the latest failed GitHub Actions build workflow run and identify the first actionable failure. Reproduce it locally where possible, fix the underlying issue without weakening tests or removing supported targets, and add or update tests if needed. Run the relevant checks, then verify the Linux, Windows, and Android arm64 build jobs. Record the root cause and verification results in docs/AGENT_LOG.md.
+
+## [ ] fix-windows-mkerofs-test: Normalize paths in mkerofs roundtrip test
+files: crates/dna-cli/src/cmds/mkerofs.rs
+Fix the Windows failure in `cmds::mkerofs::tests::mkerofs_roundtrip_via_cli`. Normalize relative paths in the test helper `collect()` before using them as map keys, using `/` separators on every platform. Keep the roundtrip assertions meaningful; do not weaken or remove the test. Verify the targeted test and the `dna-cli` test suite on Windows, and run the targeted test on Linux. Record the root cause and results in `docs/AGENT_LOG.md`.
+
+## [ ] ci-build: Verify and fix cross-platform build workflow
+files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
+After the Windows mkerofs test fix, inspect the latest build workflow run. Identify any remaining failures in Linux, Windows, or Android arm64 jobs, fix their root causes without disabling tests or removing supported targets, and verify all three jobs. Record the failure cause and verification results in `docs/AGENT_LOG.md`.
+
+## [ ] retry-cli-mke2fs: Compile and integrate the ext4 image writer
+files: crates/dna-core/src/ext4/*.rs, crates/dna-core/src/mke2fs.rs, crates/dna-core/src/fstree.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/mke2fs.rs
+The previous `cli-mke2fs` task failed after 6 rounds. First inspect the existing ext4 writer and its test/build errors. Fix and compile the writer, then integrate it into `dna mke2fs`. Support the existing task's requested options and Android-style filesystem metadata handling; preserve sparse output support. Add CLI tests that build an image from a temporary directory and extract it back, comparing file contents and relevant metadata. Run focused tests and the full workspace tests. Do not remove tests or silently drop requested options. Record the root cause and results in `docs/AGENT_LOG.md`.
+
+## [ ] retry-resize2fs: Implement and verify ext4 shrinking
+files: crates/dna-core/src/ext4/*.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
+The previous `resize2fs` task failed after 6 rounds. Inspect its failure and current ext4 implementation first. Implement `dna resize2fs -M` and an explicit target size for images produced by this project, correctly updating moved tail data, group descriptors, bitmaps, and superblock counts as required. Add tests that create an image, shrink it, and extract it back to compare contents. Run focused tests and the full workspace tests. Do not claim unsupported image layouts are handled. Record the root cause and results in `docs/AGENT_LOG.md`.
+
+## [ ] payload-pack: Implement OTA payload generation
+files: crates/dna-core/src/payload.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
+Implement payload package generation based on the repository's existing payload parsing and project requirements. Before coding, inspect the current implementation and document the supported input/output format and any unresolved format requirements in the task notes or code comments. Add roundtrip or external-tool compatibility tests using synthetic fixtures. Avoid logging secrets or large binary data. Run focused tests and record results in `docs/AGENT_LOG.md`.
+
+## [ ] dat-br: Implement dat-br conversion
+files: crates/dna-core/src/sdat2img.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
+Inspect existing `sdat2img` support and implement the missing `.dat.br` conversion workflow, including Brotli decompression and the required transfer-list handling. Add tests using small synthetic fixtures and verify output against expected image contents. Keep existing `sdat2img` behavior intact. Run focused tests and record results in `docs/AGENT_LOG.md`.
+
+## [ ] plugin-system: Design and implement a minimal plugin interface
+files: crates/dna-core/src/lib.rs, crates/dna-cli/src/main.rs, Cargo.toml
+Inspect the current architecture and define a small, documented plugin interface suitable for DNA+ CLI extensions. Implement only a secure, testable first version; do not load arbitrary native code or execute untrusted plugins without an explicit design and safeguards. Add tests and document how plugins are discovered, invoked, and restricted. Record results in `docs/AGENT_LOG.md`.
+
+## [ ] terminal-ui: Add an interactive CLI terminal mode
+files: crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, Cargo.toml
+Design and implement a minimal interactive terminal mode for discovering and running existing DNA+ commands. Preserve all current non-interactive CLI behavior. Support clean exit, help, and useful error reporting. Add tests for command selection and invalid input, and verify on Windows, Linux, and Android-compatible builds where applicable. Record results in `docs/AGENT_LOG.md`.
+
+## [ ] android-app-plan: Define Android app architecture and milestones
+files: crates/dna-jni/src/lib.rs, Cargo.toml, README.md
+Based on the original DNA+ goal, inspect current JNI/core capabilities and write an implementation plan for an Android app using COUI-Kit. Cover Android 12+, Root and non-Root modes, permission boundaries, JNI/API design, build setup, and test strategy. Do not claim the app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
+
+## [ ] desktop-app-plan: Define Slint desktop app architecture and milestones
+files: Cargo.toml, crates/dna-cli/src/main.rs, README.md
+Inspect the current project and write an implementation plan for Windows and Linux desktop support using Slint. Cover UI/core separation, packaging, platform-specific risks, and tests. Do not claim the desktop app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
