@@ -203,10 +203,10 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
         val superSize = (o.sizeGb * 1024 * 1024 * 1024).toLong()
         val target = "$out/super.img"
         val sparseArg = if (o.sparse) "--sparse " else ""
-        val parts = images.joinToString(" ") { q(it.removeSuffix(".img")) }
+        val parts = images.joinToString(",") { it.removeSuffix(".img") }
         log("> 正在合成：super.img")
         val t0 = System.currentTimeMillis()
-        val ok = exec("$dna mksuper --type ${o.type} --size $superSize --group ${q(o.group)} ${sparseArg}--image-dir ${q(pro)} --out ${q(target)} $parts")
+        val ok = exec("$dna mksuper ${q(pro)} --size $superSize --group ${q(o.group)} --parts ${q(parts)} ${sparseArg}-o ${q(target)}")
         if (!ok || !sh.ok("[ -s ${q(target)} ]")) { log("> 打包失败，请将 log 发送开发者修复！"); return }
         log("> 合成完成：${"%.1f".format(sh.size(target) / 1048576.0)} MB，用时 ${(System.currentTimeMillis() - t0) / 1000}s")
         if (!o.sparse) {
