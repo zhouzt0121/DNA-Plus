@@ -68,7 +68,7 @@ Based on the original DNA+ goal, inspect current JNI/core capabilities and write
 files: Cargo.toml, crates/dna-cli/src/main.rs, README.md
 Inspect the current project and write an implementation plan for Windows and Linux desktop support using Slint. Cover UI/core separation, packaging, platform-specific risks, and tests. Do not claim the desktop app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
 
-## [ ] jni-api: JNI API for the Android app
+## [x] jni-api: JNI API for the Android app
 files: crates/dna-jni/src/lib.rs, crates/dna-jni/Cargo.toml, crates/dna-core/src/lib.rs, crates/dna-cli/src/cmds/mod.rs
 Turn dna-jni into the app's bridge. Expose to Kotlin class `com.dnaplus.core.Native`: `version()`, `listTools()` (JSON), `run(argsJson: String, callback: ProgressCallback): Int` that runs any dna subcommand in-process (reuse the CLI dispatch; move it into a library fn if needed) and streams log lines and progress (0..100) to the callback, `cancel(jobId)`, and `detectType(path)` returning JSON. All results are JSON strings, errors never panic across JNI. Put the pure-Rust logic behind a testable non-JNI layer and unit-test it (dispatch, JSON shapes, cancel).
 

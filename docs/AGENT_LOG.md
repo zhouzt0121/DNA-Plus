@@ -40,3 +40,4 @@ existing CLI behaviour are unchanged by this plan.
 ### 2. Target architecture: UI / core separation
 
 - 2026-12-12 06:41 desktop-app-plan done in 1 round(s) by bailu-2.9-preview: Define Slint desktop app architecture and milestones
+- 2026-12-12 08:14 jni-api done in 3 round(s) by bailu-2.8, bailu-2.9-preview: JNI API for the Android app
