@@ -32,6 +32,9 @@ class Projects(private val context: Context) {
         if (sh.isDir(proReal(name, sh.root))) return Result.failure(IllegalArgumentException("$name 已存在"))
         if (!sh.mkdirs("${proReal(name, sh.root)}/out") || !sh.mkdirs(dro(name, sh.root)))
             return Result.failure(IllegalStateException("无法创建目录，请检查存储权限"))
+        val top = if (sh.root) ROOT_REAL else EXTERNAL_ROOT
+        // Keep MediaProvider from scanning ROM images; give files back to media_rw in Root mode.
+        sh.ok("touch ${Shell.q("$top/.nomedia")}" + if (sh.root) " && chown -R media_rw:media_rw ${Shell.q(top)}" else "")
         return Result.success(name)
     }
 
