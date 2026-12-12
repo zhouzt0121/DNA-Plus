@@ -30,3 +30,4 @@
   unpack the result with the existing `dna payload` command.
   No secrets or binary data logged.
 - 2026-12-12 04:57 payload-pack done in 2 round(s) by bailu-2.9-preview: Implement OTA payload generation
+- 2026-12-12 05:40 dat-br done in 1 round(s) by bailu-2.8: Implement dat-br conversion

@@ -48,7 +48,7 @@ The previous `resize2fs` task failed after 6 rounds. Inspect its failure and cur
 files: crates/dna-core/src/payload.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 Implement payload package generation based on the repository's existing payload parsing and project requirements. Before coding, inspect the current implementation and document the supported input/output format and any unresolved format requirements in the task notes or code comments. Add roundtrip or external-tool compatibility tests using synthetic fixtures. Avoid logging secrets or large binary data. Run focused tests and record results in `docs/AGENT_LOG.md`.
 
-## [ ] dat-br: Implement dat-br conversion
+## [x] dat-br: Implement dat-br conversion
 files: crates/dna-core/src/sdat2img.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 Inspect existing `sdat2img` support and implement the missing `.dat.br` conversion workflow, including Brotli decompression and the required transfer-list handling. Add tests using small synthetic fixtures and verify output against expected image contents. Keep existing `sdat2img` behavior intact. Run focused tests and record results in `docs/AGENT_LOG.md`.
 

@@ -6,6 +6,7 @@ pub mod fspatch;
 pub mod extract;
 pub mod repack_boot;
 pub mod sdat2img;
+pub mod dat_br;
 pub mod mke2fs;
 pub mod resize2fs;
 pub mod mkerofs;
