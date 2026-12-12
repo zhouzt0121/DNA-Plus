@@ -24,7 +24,7 @@ Write README.md in Chinese: what DNA+ is (pure-Rust rewrite of DNA / dna-tools),
 files: crates/dna-core/src/bootimg/*.rs, crates/dna-core/src/bootimg.rs, crates/dna-core/src/cpio.rs, crates/dna-core/src/compress.rs
 repack_boot for boot v4 and vendor_boot v4 must recompress the ramdisk with the same format as the original (detect gzip/lz4-legacy/lz4-frame/xz/lzma/zstd on unpack, store it, reuse on repack) and compute the vendor ramdisk table / bootconfig offsets exactly like AOSP mkbootimg. Add unit tests with synthetic v4 images round-tripped unpack→repack byte-identical when nothing changed.
 
-## [ ] ci-build: Investigate and fix the latest build workflow failure
+## [x] ci-build: Investigate and fix the latest build workflow failure
 files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
 Inspect the latest failed GitHub Actions build workflow run and identify the first actionable failure. Reproduce it locally where possible, fix the underlying issue without weakening tests or removing supported targets, and add or update tests if needed. Run the relevant checks, then verify the Linux, Windows, and Android arm64 build jobs. Record the root cause and verification results in docs/AGENT_LOG.md.
 
@@ -32,7 +32,7 @@ Inspect the latest failed GitHub Actions build workflow run and identify the fir
 files: crates/dna-cli/src/cmds/mkerofs.rs
 Fix the Windows failure in `cmds::mkerofs::tests::mkerofs_roundtrip_via_cli`. Normalize relative paths in the test helper `collect()` before using them as map keys, using `/` separators on every platform. Keep the roundtrip assertions meaningful; do not weaken or remove the test. Verify the targeted test and the `dna-cli` test suite on Windows, and run the targeted test on Linux. Record the root cause and results in `docs/AGENT_LOG.md`.
 
-## [ ] ci-build: Verify and fix cross-platform build workflow
+## [x] ci-build: Verify and fix cross-platform build workflow
 files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
 After the Windows mkerofs test fix, inspect the latest build workflow run. Identify any remaining failures in Linux, Windows, or Android arm64 jobs, fix their root causes without disabling tests or removing supported targets, and verify all three jobs. Record the failure cause and verification results in `docs/AGENT_LOG.md`.
 
