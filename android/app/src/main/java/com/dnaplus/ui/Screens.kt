@@ -114,13 +114,19 @@ fun MenuScreen(dark: Boolean, path: String, onSheet: (String) -> Unit, onBack: (
         Group(title = "合成菜单", colors = colors) {
             E("合成 img", "ext4 / erofs，可选 sparse、zstd", "mkimg"); Divider()
             E("合成 super", "A-only / AB / VAB", "mksuper"); Divider()
-            E("合成 payload", "把 img 打包为 payload.bin", "mkpayload")
+            E("合成 payload", "把 img 打包为 payload.bin", "mkpayload"); Divider()
+            E("合成 boot", "按原 boot 结构重新打包", "mkboot")
         }
         Group(title = "格式转换", colors = colors) {
-            E("格式转换", "后续补充", "todo")
+            E("Sparse 转 Raw", "simg2img", "simg2img"); Divider()
+            E("Raw 转 Sparse", "img2simg，输出到 out", "img2simg"); Divider()
+            E("解压 .zst", "zstd -d", "unzst"); Divider()
+            E("压缩为 .zst", "zstd，输出到 out", "zst"); Divider()
+            E("解压 ZIP", "解压卡刷包到工程目录", "unzip")
         }
         Group(title = "其他功能", colors = colors) {
             E("去除 AVB2.0 校验", "vbmeta 0x7B 写 0x01，自动备份", "avb"); Divider()
+            E("EXT4 瘦身", "resize2fs -M", "shrink"); Divider()
             E("宽容内核", "后续补充", "todo"); Divider()
             E("严格内核", "后续补充", "todo"); Divider()
             E("将目标分区合并到 system 外层", "后续补充", "todo")
@@ -298,6 +304,42 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
             Sheet(dark, "去除 AVB2.0 校验", "0x7B 写入 0x01（仅关闭 dm-verity），原文件备份为 .bak", confirmEnabled = sel.isNotEmpty(),
                 onDismiss = onDismiss, onConfirm = { val l = sel.toList(); run("去除 AVB2.0 校验") { disableAvb(l) } }) {
                 if (Loading(dark, list, "工程内没有 vbmeta*.img")) CheckList(dark, list!!.map { it to it }, sel, true)
+            }
+        }
+        "simg2img", "img2simg", "unzst", "zst", "unzip", "mkboot", "shrink" -> {
+            val (title, empty) = when (key) {
+                "simg2img" -> "Sparse 转 Raw" to "工程内没有 sparse 镜像"
+                "img2simg" -> "Raw 转 Sparse" to "工程内没有 raw 镜像"
+                "unzst" -> "解压 .zst" to "工程内没有 .zst"
+                "zst" -> "压缩为 .zst" to "工程内没有 .img"
+                "unzip" -> "解压 ZIP" to "工程内没有 .zip"
+                "mkboot" -> "合成 boot" to "工程内没有 boot 类镜像"
+                else -> "EXT4 瘦身" to "工程内没有 ext4 镜像"
+            }
+            val list = loaded(key) {
+                when (key) {
+                    "simg2img" -> ops.imagesWithType().filter { it.second == "sparse" }.map { it.first }
+                    "img2simg" -> ops.imagesWithType().filter { it.second != "sparse" }.map { it.first }
+                    "unzst" -> ops.files(".zst")
+                    "zst" -> ops.images()
+                    "unzip" -> ops.files(".zip")
+                    "mkboot" -> ops.bootImages()
+                    else -> ops.ext4Images()
+                }
+            }
+            var level by remember { mutableIntStateOf(19) }
+            Sheet(dark, title, confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss, onConfirm = {
+                val l = sel.toList(); val lv = level; val d = del
+                run(title) {
+                    when (key) {
+                        "simg2img" -> simg2img(l); "img2simg" -> img2simg(l); "unzst" -> zstdDecompress(l, d)
+                        "zst" -> zstdCompress(l, lv); "unzip" -> unzip(l); "mkboot" -> repackBoot(l); else -> shrink(l)
+                    }
+                }
+            }) {
+                if (Loading(dark, list, empty)) CheckList(dark, list!!.map { it to it }, sel, true)
+                if (key == "zst") Stepper(dark, "ZSTD 压缩比", level, 1..22) { level = it }
+                if (key == "unzst") SwitchLine(dark, "删除源文件", del) { del = it }
             }
         }
         "dump" -> {

@@ -79,7 +79,10 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
             if (info !in EXTRACTABLE) { log("> 跳过：$i <$info>"); continue }
             log("> 开始分解：$i <$info>")
             val ok = exec("$dna extract -i ${q("$pro/$i")} -o ${q(dro)} -t $info")
-            if (ok && sh.exists("$dro/${i.removeSuffix(".img")}")) {
+            val dir = "$dro/${i.removeSuffix(".img")}"
+            val empty = sh.isDir(dir) && sh.out("ls -A ${q(dir)} | head -n 1").isNullOrBlank()
+            if (ok && empty) log("> 分解结果为空！该镜像格式暂不支持，请将 log 发送开发者修复！")
+            else if (ok && sh.exists(dir)) {
                 log("> 分解完成，文件位于：$dro")
                 if (del) { log("> 正在删除：$i"); sh.rm("$pro/$i") }
             } else log("> 分解失败！请将 log 发送开发者修复！")
@@ -251,6 +254,58 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
         log("> 正在打包：payload.bin")
         val ok = exec("$dna payloadpack ${q("$out/payload.bin")} " + images.joinToString(" ") { q("$pro/$it") })
         log(if (ok) "> 打包完成，文件位于：$out" else "> 打包失败！请将 log 发送开发者修复！")
+    }
+
+    // ---------- 格式转换 ----------
+
+    fun files(vararg ext: String): List<String> = sh.list(pro, false).filter { f -> ext.any { f.endsWith(it) } }
+
+    fun simg2img(images: List<String>) = images.forEach { i ->
+        val o = "$pro/${i.removeSuffix(".img")}.raw.img"
+        log("> Sparse → Raw：$i")
+        log(if (exec("$dna simg2img ${q("$pro/$i")} ${q(o)}")) "> 完成：$o" else "> 转换失败！")
+    }
+
+    fun img2simg(images: List<String>) = images.forEach { i ->
+        val o = "$out/${i.removeSuffix(".img")}.img"
+        log("> Raw → Sparse：$i")
+        log(if (exec("$dna img2simg ${q("$pro/$i")} ${q(o)}")) "> 完成：$o" else "> 转换失败！")
+    }
+
+    fun zstdDecompress(files: List<String>, del: Boolean) = files.forEach { f ->
+        log("> 解压：$f")
+        val ok = exec("$dna zstd -d -f ${q("$pro/$f")} -o ${q("$pro/${f.removeSuffix(".zst")}")}")
+        log(if (ok) "> 完成：$pro/${f.removeSuffix(".zst")}" else "> 解压失败！")
+        if (ok && del) sh.rm("$pro/$f")
+    }
+
+    fun zstdCompress(files: List<String>, level: Int) = files.forEach { f ->
+        log("> 压缩：$f (等级 $level)")
+        val o = "$out/$f.zst"
+        log(if (exec("$dna zstd -f -$level ${q("$pro/$f")} -o ${q(o)}")) "> 完成：$o" else "> 压缩失败！")
+    }
+
+    fun unzip(files: List<String>) = files.forEach { f ->
+        log("> 解压：$f")
+        log(if (exec("$dna unzip -o -d ${q(pro)} ${q("$pro/$f")}")) "> 完成：$pro" else "> 解压失败！")
+    }
+
+    fun repackBoot(images: List<String>) = images.forEach { i ->
+        val n = i.removeSuffix(".img")
+        val dir = "$dro/$n"
+        if (!sh.isDir(dir)) { log("> 未找到分解目录：$dir，请先分解 $i"); return@forEach }
+        log("> 合成：$i")
+        val ok = exec("cd ${q(dir)} && $dna repack_boot -i ${q("$pro/$i")} -o ${q("$out/$i")} -d ${q(dir)}")
+        log(if (ok) "> 完成：$out/$i" else "> 合成失败！请将 log 发送开发者修复！")
+    }
+
+    fun bootImages(): List<String> = imagesWithType().filter { it.second.contains("boot") }.map { it.first }
+
+    fun ext4Images(): List<String> = imagesWithType().filter { it.second.startsWith("ext") }.map { it.first }
+
+    fun shrink(images: List<String>) = images.forEach { i ->
+        log("> EXT4 瘦身：$i")
+        log(if (exec("$dna resize2fs -M ${q("$pro/$i")}")) "> 完成，大小：${sh.size("$pro/$i")} 字节" else "> 失败！")
     }
 
     // ---------- 其他功能 ----------
