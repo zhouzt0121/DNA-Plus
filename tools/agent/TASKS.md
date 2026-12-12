@@ -72,14 +72,14 @@ Inspect the current project and write an implementation plan for Windows and Lin
 files: crates/dna-jni/src/lib.rs, crates/dna-jni/Cargo.toml, crates/dna-core/src/lib.rs, crates/dna-cli/src/cmds/mod.rs
 Turn dna-jni into the app's bridge. Expose to Kotlin class `com.dnaplus.core.Native`: `version()`, `listTools()` (JSON), `run(argsJson: String, callback: ProgressCallback): Int` that runs any dna subcommand in-process (reuse the CLI dispatch; move it into a library fn if needed) and streams log lines and progress (0..100) to the callback, `cancel(jobId)`, and `detectType(path)` returning JSON. All results are JSON strings, errors never panic across JNI. Put the pure-Rust logic behind a testable non-JNI layer and unit-test it (dispatch, JSON shapes, cancel).
 
-## [!] desktop-skeleton: Slint desktop app skeleton
+## [ ] desktop-skeleton: Slint desktop app skeleton
 files: Cargo.toml, crates/dna-core/src/lib.rs, crates/dna-cli/src/cmds/mod.rs, README.md
-check: sudo apt-get install -y -q libfontconfig1-dev libxkbcommon-dev >/dev/null 2>&1; cargo build -p dna-desktop
-New workspace crate crates/dna-desktop (binary `dna-plus`), Slint UI with a COUI/ColorOS-like look (rounded cards, light/dark, accent blue). Left nav: 解包 (extract img/super/payload/boot), 打包 (mkerofs/mke2fs/lpmake/repack boot/payload pack/dat-br), 工具 (gettype, sparse, fspatch, resize2fs), 设置. Phase 1: the window, navigation, a file picker (rfd crate) and one working page — 解包 — that runs the matching dna-core function on a background thread with a live log view and progress bar. Keep UI in .slint files, logic in Rust. Must build on Linux and Windows (default slint backend). Add unit tests for the non-UI job runner.
+check: cargo build -p dna-desktop
+New workspace crate crates/dna-desktop (binary `dna-plus`), Slint UI with a COUI/ColorOS-like look (rounded cards, light/dark, accent blue). Left nav: 解包 (extract img/super/payload/boot), 打包 (mkerofs/mke2fs/lpmake/repack boot/payload pack/dat-br), 工具 (gettype, sparse, fspatch, resize2fs), 设置. Phase 1: the window, navigation, a file picker (rfd crate) and one working page — 解包 — that runs the matching dna-core function on a background thread with a live log view and progress bar. Keep UI in .slint files, logic in Rust. Must build on Linux and Windows (default slint backend). Add unit tests for the non-UI job runner. Notes from the failed first attempt: system libs (fontconfig, xkbcommon, gtk3) are now installed by the workflow; in Slint a Window may not set both `width` and `min-width` (or `height` and `min-height`) — use `preferred-width/preferred-height` plus `min-*`. Use `slint = "1"` with `slint-build` in build.rs, and rfd with default features.
 
 ## [ ] desktop-pages: Slint desktop remaining pages
 files: crates/dna-desktop/src/*.rs, crates/dna-desktop/ui/*.slint, crates/dna-desktop/Cargo.toml
-check: sudo apt-get install -y -q libfontconfig1-dev libxkbcommon-dev >/dev/null 2>&1; cargo build -p dna-desktop
+check: cargo build -p dna-desktop
 Implement the 打包, 工具 and 设置 pages from desktop-skeleton, each calling dna-core through the existing job runner with log + progress. 设置: output directory, theme (follow system/light/dark), language (zh/en). Persist settings to a TOML file in the platform config dir (dirs crate). Add the dna-desktop binary to the linux and windows jobs in .github/workflows/build.yml (build + upload artifact).
 
 ## [ ] android-skeleton: Android app skeleton (COUI-Kit, Root/non-Root)

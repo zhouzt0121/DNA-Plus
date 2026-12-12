@@ -32,6 +32,8 @@ jobs:
           ref: main
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: System libs for Slint
+        run: sudo apt-get update -q && sudo apt-get install -y -q libfontconfig1-dev libxkbcommon-dev libgtk-3-dev
       - name: Run Bailu on next task
         env:
           BAILU_API_KEY: ${{ secrets.BAILU_API_KEY }}
