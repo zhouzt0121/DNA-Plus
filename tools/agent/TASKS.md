@@ -52,7 +52,7 @@ Implement payload package generation based on the repository's existing payload 
 files: crates/dna-core/src/sdat2img.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 Inspect existing `sdat2img` support and implement the missing `.dat.br` conversion workflow, including Brotli decompression and the required transfer-list handling. Add tests using small synthetic fixtures and verify output against expected image contents. Keep existing `sdat2img` behavior intact. Run focused tests and record results in `docs/AGENT_LOG.md`.
 
-## [ ] plugin-system: Design and implement a minimal plugin interface
+## [x] plugin-system: Design and implement a minimal plugin interface
 files: crates/dna-core/src/lib.rs, crates/dna-cli/src/main.rs, Cargo.toml
 Inspect the current architecture and define a small, documented plugin interface suitable for DNA+ CLI extensions. Implement only a secure, testable first version; do not load arbitrary native code or execute untrusted plugins without an explicit design and safeguards. Add tests and document how plugins are discovered, invoked, and restricted. Record results in `docs/AGENT_LOG.md`.
 

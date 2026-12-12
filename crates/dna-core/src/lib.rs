@@ -9,6 +9,7 @@ pub mod sparse;
 pub mod sdat2img;
 pub mod lp;
 pub mod payload;
+pub mod plugin;
 pub mod compress;
 pub mod cpio;
 pub mod bootimg;
@@ -21,3 +22,4 @@ pub mod mkerofs;
 pub mod zstdcmd;
 
 pub use error::{DnaError, Result};
+pub use plugin::{DnaPlugin, PluginManifest, PluginRegistry, PLUGIN_API_VERSION};
