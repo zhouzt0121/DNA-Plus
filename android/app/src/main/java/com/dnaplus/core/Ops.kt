@@ -165,10 +165,30 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
                 if (!ok) sh.rm(img)
                 if (o.resize && sh.exists(img)) { log("> 开始压缩：$i.img <ext4>"); exec("$dna resize2fs -M ${q(img)}") }
             } else {
-                log("> 正在合成：$i.img <erofs ${o.compress},${o.level}>")
-                val ok = exec("$dna mkerofs -z${o.compress},${o.level} -T 1230768000 --mount-point=/$i " +
-                    "--fs-config-file=${q(fs)} --file-contexts=${q(fc)} ${q(img)} ${q("$dro/$i")}")
-                if (!ok) sh.rm(img)
+                // Per user's dna_pack.sh: mount-point calibrated from fs_config (_a/_b), non-ASCII
+                // file_contexts lines dropped, 64K pclusters, temp image then .bak swap.
+                val base = i.removeSuffix("_a").removeSuffix("_b")
+                val mnt = if (sh.ok("grep -q ${q("^$i/")} ${q(fs)}")) i
+                    else if (sh.ok("grep -q ${q("^$base/")} ${q(fs)}")) base else i
+                val fc2 = "$dro/config/.${i}_fc.ascii"
+                sh.ok("LC_ALL=C grep -v \"$(printf '[\\200-\\377]')\" ${q(fc)} > ${q(fc2)}; true")
+                val skipped = sh.out("LC_ALL=C grep -c \"$(printf '[\\200-\\377]')\" ${q(fc)}")?.trim()?.toIntOrNull() ?: 0
+                if (skipped > 0) log("> 已跳过 $skipped 行含非 ASCII 字符的 contexts")
+                val tmp = "$out/.$i.new.img"
+                sh.rm(tmp)
+                log("> 正在合成：$i.img <erofs ${o.compress},${o.level} -C65536 mount-point=$mnt>")
+                val t0 = System.currentTimeMillis()
+                val ok = exec("$dna mkerofs -z${o.compress},${o.level} -C 65536 -T 1230768000 --mount-point=$mnt " +
+                    "--fs-config-file=${q(fs)} --file-contexts=${q(fc2)} ${q(tmp)} ${q("$dro/$i")}")
+                sh.rm(fc2)
+                if (!ok || !sh.ok("[ -s ${q(tmp)} ]")) sh.rm(tmp)
+                else {
+                    if (sh.exists(img)) sh.ok("mv -f ${q(img)} ${q("$img.bak")}")
+                    sh.ok("mv -f ${q(tmp)} ${q(img)}")
+                    val sz = sh.out("stat -c %s ${q(img)}")?.trim()?.toLongOrNull() ?: 0L
+                    if (sz % 4096 != 0L) log("> 警告：$i.img 大小 $sz 未按 4096 对齐")
+                    log("> 用时 ${(System.currentTimeMillis() - t0) / 1000}s，大小 ${"%.1f".format(sz / 1048576.0)} MB")
+                }
             }
             if (!sh.exists(img)) { log("> 打包失败！请将 log 发送开发者修复！"); continue }
             postProcess(img, o.sparse, o.zstd, o.zstdLevel)
