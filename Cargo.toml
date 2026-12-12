@@ -3,6 +3,7 @@ members = [
     "crates/dna-core",
     "crates/dna-cli",
     "crates/dna-jni",
+    "crates/dna-desktop",
 ]
 resolver = "2"
 

@@ -19,13 +19,14 @@ DNA+ 可用于处理 Android 构建与刷机过程中常见的镜像与文件格
 
 ## 架构
 
-本仓库是一个 Cargo workspace（`resolver = "2"`，Rust stable 1.80+，edition 2021），包含三个 crate：
+本仓库是一个 Cargo workspace（`resolver = "2"`，Rust stable 1.80+，edition 2021），包含四个 crate：
 
 | Crate | 类型 | 说明 |
 | --- | --- | --- |
 | `crates/dna-core` | 库（`dna_core`） | 全部核心逻辑：镜像格式读写、文件系统实现、压缩/解压、LP、bootimg、EROFS、ext4、F2FS、sparse、sdat2img、payload 等。无 FFI（JNI 除外），不负责命令行打印。 |
 | `crates/dna-cli` | 可执行文件（`dna`） | 命令行入口。手写参数解析以模拟原工具的 getopt 行为，子命令分发与输出打印均在此层。 |
 | `crates/dna-jni` | 动态库（`dna_jni`，cdylib） | JNI 封装，使用 `jni = "0.21"`，供 Android 应用通过 JNI 调用 `dna-core`。这是仓库中唯一使用 `unsafe` 的部分。 |
+| `crates/dna-desktop` | 可执行文件（`dna-plus`） | 桌面应用（Phase 1 骨架）。Slint UI（`.slint` 文件）+ `rfd` 文件选择器，后台线程调用 `dna-core` 并实时回传日志/进度；非 UI 的任务运行器位于 `src/job.rs` 并带单元测试。 |
 
 目录结构如下：
 
@@ -37,7 +38,8 @@ DNA+ 可用于处理 Android 构建与刷机过程中常见的镜像与文件格
 ├── crates
 │   ├── dna-core      # 核心逻辑（纯 Rust）
 │   ├── dna-cli       # 命令行工具 `dna`
-│   └── dna-jni       # Android JNI 绑定
+│   ├── dna-jni       # Android JNI 绑定
+│   └── dna-desktop   # 桌面应用 `dna-plus`（Slint）
 └── docs
     └── AGENT_LOG.md
 ~~~
@@ -91,9 +93,12 @@ cargo test --workspace
 
 # 只构建命令行工具
 cargo build -p dna-cli --release
+
+# 只构建桌面应用（生成 dna-plus；Linux 需 fontconfig/xkbcommon/gtk3 等系统库）
+cargo build -p dna-desktop --release
 ~~~
 
-构建完成后，命令行程序位于 `target/release/dna`。
+构建完成后，命令行程序位于 `target/release/dna`，桌面程序位于 `target/release/dna-plus`。
 
 ### Android 构建
 
@@ -127,7 +132,7 @@ linker = "<NDK>/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android2
 以下应用目前为规划中，尚未包含在本仓库的 workspace 中：
 
 - **Android 应用**：基于 COUI-Kit（Jetpack Compose）构建，支持 Root 与非 Root 两种模式，最低支持 Android 12（API 31）以上版本。应用将通过 `dna-jni` 调用 `dna-core` 的核心功能。
-- **桌面应用**：基于 Slint 构建的桌面端图形界面，与命令行工具共享 `dna-core` 逻辑。
+- **桌面应用**：基于 Slint 构建的桌面端图形界面，与命令行工具共享 `dna-core` 逻辑。Phase 1 骨架已落地于 `crates/dna-desktop`（二进制 `dna-plus`）：窗口、左侧导航（解包/打包/工具/设置）、浅色/深色、文件选择器，以及可工作的「解包」页——在后台线程调用 `dna-core` 完成 sparse→raw 转换并实时显示日志与进度；其余页面与完整解包分发为后续阶段。
 
 ## 许可证
 
@@ -137,7 +142,7 @@ DNA+ 以 GNU General Public License v3.0（GPL-3.0）发布，详见 [LICENSE](L
 
 DNA+ 的实现参考并借鉴了以下项目，在此表示感谢：
 
-- [tao1996/DNA_Android](https://github.com/tao1996/DNA_Android) — 原 DNA Android 工具及 payload 解包实现
+- [tao1996/DNA_Android](https://github.com/tao1996/DNA_Android) — 原 dna 命令行工具（C/C++）
 - [tao1996/dna-tools](https://github.com/tao1996/dna-tools) — 原 dna 命令行工具（C/C++）
 - [ItosEO/COUI-Kit](https://github.com/ItosEO/COUI-Kit) — Android 应用规划中使用的 UI 框架
 - AOSP（Android Open Source Project）— LP metadata、sparse、boot image 等格式规范与参考实现

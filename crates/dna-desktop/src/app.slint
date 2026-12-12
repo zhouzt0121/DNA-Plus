@@ -1,0 +1,425 @@
+import { Button, LineEdit, TextEdit } from "std-widgets.slint";
+
+// COUI/ColorOS-like desktop shell: rounded cards, accent blue,
+// light/dark surfaces driven by the `dark-mode` property.
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <color> fg;
+    in property <color> active-bg;
+    callback activate;
+
+    border-radius: 10px;
+    background: active ? active-bg : transparent;
+
+    Text {
+        x: 14px;
+        width: parent.width - 14px;
+        height: parent.height;
+        text: label;
+        color: fg;
+        font-size: 14px;
+        font-weight: active ? 600 : 400;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            root.activate();
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <color> surface;
+    border-radius: 16px;
+    background: surface;
+}
+
+component PathRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    in property <color> fg;
+    in property <bool> enabled;
+    callback browse;
+
+    spacing: 8px;
+    alignment: center;
+
+    Text {
+        text: label;
+        color: fg;
+        font-size: 13px;
+        width: 64px;
+        vertical-alignment: center;
+    }
+
+    LineEdit {
+        horizontal-stretch: 1;
+        text <=> value;
+        enabled: enabled;
+        placeholder-text: "点击右侧按钮选择，或直接输入路径";
+    }
+
+    Button {
+        text: "浏览…";
+        enabled: enabled;
+        clicked => {
+            root.browse();
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "DNA+ Desktop";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 880px;
+    min-height: 600px;
+    background: dark-mode ? #111318 : #f2f4f7;
+
+    in-out property <string> input-path;
+    in-out property <string> output-path;
+    in-out property <string> log-text;
+    in-out property <string> status-text: "就绪";
+    in-out property <int> progress: 0;
+    in-out property <float> progress-value: 0.0;
+    in-out property <bool> busy: false;
+    in-out property <bool> dark-mode: false;
+    in-out property <int> current-page: 0;
+
+    callback pick-input;
+    callback pick-output;
+    callback start-extract;
+    callback toggle-dark;
+
+    property <color> accent: #0a6cff;
+    property <color> fg: dark-mode ? #e8eaed : #191c1f;
+    property <color> muted: dark-mode ? #9aa0a6 : #6b7280;
+    property <color> surface: dark-mode ? #1c1f26 : #ffffff;
+    property <color> sidebar-bg: dark-mode ? #171a20 : #e9edf3;
+    property <color> track-bg: dark-mode ? #2c3038 : #dfe4ec;
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        // ---- Left navigation -------------------------------------------
+        Rectangle {
+            width: 208px;
+            background: sidebar-bg;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                alignment: start;
+
+                Text {
+                    text: "DNA+";
+                    color: fg;
+                    font-size: 24px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "Android 镜像工具箱";
+                    color: muted;
+                    font-size: 12px;
+                }
+
+                Rectangle {
+                    height: 10px;
+                }
+
+                NavItem {
+                    height: 40px;
+                    label: "解包";
+                    active: current-page == 0;
+                    fg: fg;
+                    active-bg: surface;
+                    activate => {
+                        current-page = 0;
+                    }
+                }
+
+                NavItem {
+                    height: 40px;
+                    label: "打包";
+                    active: current-page == 1;
+                    fg: fg;
+                    active-bg: surface;
+                    activate => {
+                        current-page = 1;
+                    }
+                }
+
+                NavItem {
+                    height: 40px;
+                    label: "工具";
+                    active: current-page == 2;
+                    fg: fg;
+                    active-bg: surface;
+                    activate => {
+                        current-page = 2;
+                    }
+                }
+
+                NavItem {
+                    height: 40px;
+                    label: "设置";
+                    active: current-page == 3;
+                    fg: fg;
+                    active-bg: surface;
+                    activate => {
+                        current-page = 3;
+                    }
+                }
+            }
+        }
+
+        // ---- Main area --------------------------------------------------
+        VerticalLayout {
+            padding: 20px;
+            spacing: 16px;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                Text {
+                    text: current-page == 0 ? "解包" : current-page == 1 ? "打包" : current-page == 2 ? "工具" : "设置";
+                    color: fg;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: dark-mode ? "浅色模式" : "深色模式";
+                    clicked => {
+                        root.toggle-dark();
+                    }
+                }
+            }
+
+            // Page 0: 解包 (working in Phase 1)
+            if current-page == 0 : VerticalLayout {
+                spacing: 16px;
+                vertical-stretch: 1;
+
+                Card {
+                    surface: surface;
+                    height: 196px;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "选择镜像文件，输出到目录。sparse 镜像将在后台线程中转换为 raw，其余类型将在后续阶段接入完整解包流程。";
+                            color: muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        PathRow {
+                            label: "输入文件";
+                            value <=> input-path;
+                            fg: fg;
+                            enabled: !busy;
+                            browse => {
+                                root.pick-input();
+                            }
+                        }
+
+                        PathRow {
+                            label: "输出目录";
+                            value <=> output-path;
+                            fg: fg;
+                            enabled: !busy;
+                            browse => {
+                                root.pick-output();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+
+                            Button {
+                                text: busy ? "处理中…" : "开始解包";
+                                enabled: !busy;
+                                clicked => {
+                                    root.start-extract();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    surface: surface;
+                    vertical-stretch: 1;
+                    min-height: 200px;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+
+                            Text {
+                                text: "进度";
+                                color: fg;
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    text: status-text;
+                                    color: muted;
+                                    font-size: 12px;
+                                }
+
+                                Text {
+                                    text: progress + "%";
+                                    color: muted;
+                                    font-size: 12px;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: track-bg;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: parent.height;
+                                width: progress-value * parent.width;
+                                border-radius: 4px;
+                                background: accent;
+                            }
+                        }
+
+                        Text {
+                            text: "日志";
+                            color: fg;
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        TextEdit {
+                            vertical-stretch: 1;
+                            text: log-text;
+                            read-only: true;
+                            font-family: "monospace";
+                            font-size: 12px;
+                        }
+                    }
+                }
+            }
+
+            // Page 1: 打包 (planned)
+            if current-page == 1 : Card {
+                surface: surface;
+                height: 260px;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "打包（规划中）";
+                        color: fg;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: "mkerofs · mke2fs · lpmake · repack_boot · payload pack · dat-br 将在后续阶段接入 dna-core。";
+                        color: muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Page 2: 工具 (planned)
+            if current-page == 2 : Card {
+                surface: surface;
+                height: 220px;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "工具（规划中）";
+                        color: fg;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: "gettype · sparse 互转 · fspatch · resize2fs 将在后续阶段接入。";
+                        color: muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Page 3: 设置
+            if current-page == 3 : Card {
+                surface: surface;
+                height: 220px;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    Text {
+                        text: "外观";
+                        color: fg;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Text {
+                            text: "深色模式";
+                            color: fg;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+
+                        Button {
+                            text: dark-mode ? "开" : "关";
+                            clicked => {
+                                root.toggle-dark();
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "DNA+ Desktop（dna-plus）· Slint UI + dna-core · Phase 1 骨架";
+                        color: muted;
+                        font-size: 13px;
+                    }
+                }
+            }
+        }
+    }
+}

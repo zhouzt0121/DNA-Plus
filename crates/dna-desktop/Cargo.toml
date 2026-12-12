@@ -1,0 +1,21 @@
+[package]
+name = "dna-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "DNA+ desktop application (Slint UI over dna-core)"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "dna-plus"
+path = "src/main.rs"
+
+[dependencies]
+dna-core = { path = "../dna-core" }
+slint = { version = "1", default-features = true }
+rfd = { version = "0.15", default-features = true }
+
+[build-dependencies]
+slint-build = "1"
+
+[dev-dependencies]
+tempfile = "3"
