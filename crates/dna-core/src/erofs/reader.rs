@@ -884,8 +884,9 @@ impl ErofsReader {
             if id_off + 4 > ibody.len() {
                 break;
             }
-            let rel = crate::erofs::rd_u32_pub(&ibody, id_off) as u64;
-            if xattr_block_off != 0 || rel != 0 {
+            // Shared xattr id is in 4-byte units from xattr_blkaddr.
+            let rel = crate::erofs::rd_u32_pub(&ibody, id_off) as u64 * 4;
+            {
                 if let Ok(entry) = self.parse_xattr_entry_at(xattr_block_off + rel) {
                     let name = self.resolve_xattr_name(&entry, &prefixes);
                     out.push((name, entry.value.clone()));
