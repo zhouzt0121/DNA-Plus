@@ -69,3 +69,4 @@ of arbitrary native code and no execution of untrusted plugins.
 - Manual: `dna plugins` prints "no plugins registered ...";
   `dna plugin run nope` exits 1; built-in commands unchanged.
 - 2026-12-12 05:58 plugin-system done in 2 round(s) by bailu-2.9-preview: Design and implement a minimal plugin interface
+- 2026-12-12 06:26 terminal-ui FAILED after 6 rounds: Add an interactive CLI terminal mode

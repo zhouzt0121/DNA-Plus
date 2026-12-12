@@ -56,7 +56,7 @@ Inspect existing `sdat2img` support and implement the missing `.dat.br` conversi
 files: crates/dna-core/src/lib.rs, crates/dna-cli/src/main.rs, Cargo.toml
 Inspect the current architecture and define a small, documented plugin interface suitable for DNA+ CLI extensions. Implement only a secure, testable first version; do not load arbitrary native code or execute untrusted plugins without an explicit design and safeguards. Add tests and document how plugins are discovered, invoked, and restricted. Record results in `docs/AGENT_LOG.md`.
 
-## [ ] terminal-ui: Add an interactive CLI terminal mode
+## [!] terminal-ui: Add an interactive CLI terminal mode
 files: crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, Cargo.toml
 Design and implement a minimal interactive terminal mode for discovering and running existing DNA+ commands. Preserve all current non-interactive CLI behavior. Support clean exit, help, and useful error reporting. Add tests for command selection and invalid input, and verify on Windows, Linux, and Android-compatible builds where applicable. Record results in `docs/AGENT_LOG.md`.
 
