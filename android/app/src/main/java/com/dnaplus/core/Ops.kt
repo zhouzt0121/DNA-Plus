@@ -220,6 +220,7 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
         if (o.sparse) args.append("--sparse ")
         var groupA = 0L; var groupB = 0L
         val done = HashSet<String>()
+        val misaligned = ArrayList<String>()
         for (i in images) {
             if (sh.exists("$pro/$i") && gettype("$pro/$i") == "sparse") {
                 log("> 转换为 raw：$i")
@@ -233,6 +234,7 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
                 val a = "$pro/${image}_a.img"; val b = "$pro/${image}_b.img"
                 if (sh.exists(a) && sh.exists(b)) {
                     val sa = sh.size(a); val sb = sh.size(b)
+                    if (sa % 4096 != 0L) misaligned += "${image}_a"; if (sb % 4096 != 0L) misaligned += "${image}_b"
                     groupA += sa; groupB += sb
                     args.append("--partition ${image}_a:none:$sa:${g}_a --image ${image}_a=${q(a)} ")
                     args.append("--partition ${image}_b:none:$sb:${g}_b --image ${image}_b=${q(b)} ")
@@ -240,28 +242,48 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
                     val p = "$pro/$image.img"
                     if (i != "$image.img") sh.ok("mv ${q("$pro/$i")} ${q(p)}")
                     val s = sh.size(p)
+                    if (s % 4096 != 0L) misaligned += image
                     groupA += s; groupB += s
                     args.append("--partition ${image}_a:none:$s:${g}_a --image ${image}_a=${q(p)} ")
                     args.append("--partition ${image}_b:none:0:${g}_b ")
                 }
             } else {
                 val p = "$pro/$image.img"
-                if (sh.exists(p)) args.append("--partition $image:none:${sh.size(p)}:$g --image $image=${q(p)} ")
+                if (sh.exists(p)) {
+                    val s = sh.size(p); groupA += s
+                    if (s % 4096 != 0L) misaligned += image
+                    args.append("--partition $image:none:$s:$g --image $image=${q(p)} ")
+                }
             }
+        }
+        // Per user's dna_super.sh: 4K alignment, payload limit (~10 MiB reserved), free-space check.
+        val maxPayload = superSize - 10L * 1024 * 1024
+        log("> 合计：${"%.1f".format(groupA / 1048576.0)} MB | 上限 ${"%.1f".format(maxPayload / 1048576.0)} MB | 余量 ${"%.1f".format((maxPayload - groupA) / 1048576.0)} MB")
+        if (groupA > maxPayload || groupB > maxPayload) { log("> 子分区合计超出 super 可用容量，请先精简分区"); return }
+        if (misaligned.isNotEmpty()) { log("> 以下镜像未按 4096 对齐：${misaligned.joinToString()}"); return }
+        val availKb = sh.out("df -k ${q(out)} | awk 'NR==2{print \$4}'")?.trim()?.toLongOrNull()
+        val needKb = (if (o.sparse) groupA else superSize) / 1024 + 131072
+        if (availKb != null && availKb < needKb) {
+            log("> 剩余空间不足：可用 ${"%.2f".format(availKb / 1048576.0)} GiB，至少需要 ${"%.2f".format(needKb / 1048576.0)} GiB"); return
         }
         args.append("--device super:$superSize ")
         var groupSize = superSize / 2
-        if (groupA > groupSize || groupB > groupSize) groupSize = superSize
+        if (o.type == "VAB" || groupA > groupSize || groupB > groupSize) groupSize = superSize
         if (ab) {
             args.append("--metadata-slots 3 --group ${o.group}_a:$groupSize --group ${o.group}_b:$groupSize ")
         } else {
             args.append("--metadata-slots 2 --group ${o.group}:$superSize ")
         }
         if (o.type == "VAB") args.append("--virtual-ab ")
-        val target = "$out/super_new.img"
-        args.append("-F --output ${q(target)}")
+        val target = "$out/super.img"
+        val tmp = "$out/.super.new.img"
+        sh.rm(tmp)
+        args.append("-F --output ${q(tmp)}")
         log("> 正在合成：super.img")
-        if (!exec("$dna lpmake $args")) { log("> 打包失败，请将 log 发送开发者修复！"); return }
+        val t0 = System.currentTimeMillis()
+        if (!exec("$dna lpmake $args") || !sh.ok("[ -s ${q(tmp)} ]")) { sh.rm(tmp); log("> 打包失败，请将 log 发送开发者修复！"); return }
+        sh.rm(target); sh.ok("mv -f ${q(tmp)} ${q(target)}")
+        log("> 合成完成：${"%.1f".format(sh.size(target) / 1048576.0)} MB，用时 ${(System.currentTimeMillis() - t0) / 1000}s")
         if (o.zstd) {
             log("> 正在转换：super.img.zst <zstd>")
             exec("$dna zstd -f -T0 -${o.zstdLevel} ${q(target)} -o ${q("$out/super.img.zst")}")
