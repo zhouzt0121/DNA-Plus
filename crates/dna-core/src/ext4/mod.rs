@@ -1,5 +1,6 @@
 pub mod extract;
 pub mod reader;
+pub mod resize;
 pub mod writer;
 
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -91,8 +92,6 @@ pub struct Superblock {
     pub min_extra_isize: u16, pub want_extra_isize: u16, pub flags: u32,
 }
 
-// Manual Default: last_mounted is [u8; 64], and arrays longer than 32 do
-// not implement Default, so #[derive(Default)] fails (E0277).
 impl Default for Superblock {
     fn default() -> Self {
         Superblock {
@@ -246,7 +245,6 @@ pub struct Inode {
     pub generation: u32, pub file_acl: u64, pub extra_isize: u16, pub checksum_hi: u16, pub i_block: [u8; 60],
 }
 
-// Manual Default: i_block is [u8; 60] (> 32), so derive(Default) fails.
 impl Default for Inode {
     fn default() -> Self {
         Inode {

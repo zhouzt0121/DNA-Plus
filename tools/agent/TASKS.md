@@ -40,7 +40,7 @@ After the Windows mkerofs test fix, inspect the latest build workflow run. Ident
 files: crates/dna-core/src/ext4/*.rs, crates/dna-core/src/mke2fs.rs, crates/dna-core/src/fstree.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/mke2fs.rs
 The previous `cli-mke2fs` task failed after 6 rounds. First inspect the existing ext4 writer and its test/build errors. Fix and compile the writer, then integrate it into `dna mke2fs`. Support the existing task's requested options and Android-style filesystem metadata handling; preserve sparse output support. Add CLI tests that build an image from a temporary directory and extract it back, comparing file contents and relevant metadata. Run focused tests and the full workspace tests. Do not remove tests or silently drop requested options. Record the root cause and results in `docs/AGENT_LOG.md`.
 
-## [ ] retry-resize2fs: Implement and verify ext4 shrinking
+## [x] retry-resize2fs: Implement and verify ext4 shrinking
 files: crates/dna-core/src/ext4/*.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 The previous `resize2fs` task failed after 6 rounds. Inspect its failure and current ext4 implementation first. Implement `dna resize2fs -M` and an explicit target size for images produced by this project, correctly updating moved tail data, group descriptors, bitmaps, and superblock counts as required. Add tests that create an image, shrink it, and extract it back to compare contents. Run focused tests and the full workspace tests. Do not claim unsupported image layouts are handled. Record the root cause and results in `docs/AGENT_LOG.md`.
 
