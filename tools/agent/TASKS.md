@@ -44,7 +44,7 @@ The previous `cli-mke2fs` task failed after 6 rounds. First inspect the existing
 files: crates/dna-core/src/ext4/*.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 The previous `resize2fs` task failed after 6 rounds. Inspect its failure and current ext4 implementation first. Implement `dna resize2fs -M` and an explicit target size for images produced by this project, correctly updating moved tail data, group descriptors, bitmaps, and superblock counts as required. Add tests that create an image, shrink it, and extract it back to compare contents. Run focused tests and the full workspace tests. Do not claim unsupported image layouts are handled. Record the root cause and results in `docs/AGENT_LOG.md`.
 
-## [ ] payload-pack: Implement OTA payload generation
+## [x] payload-pack: Implement OTA payload generation
 files: crates/dna-core/src/payload.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 Implement payload package generation based on the repository's existing payload parsing and project requirements. Before coding, inspect the current implementation and document the supported input/output format and any unresolved format requirements in the task notes or code comments. Add roundtrip or external-tool compatibility tests using synthetic fixtures. Avoid logging secrets or large binary data. Run focused tests and record results in `docs/AGENT_LOG.md`.
 

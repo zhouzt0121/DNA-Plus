@@ -17,6 +17,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("img2simg", "raw 转 sparse"),
     ("simg2img", "sparse 转 raw"),
     ("payload", "解包 payload.bin"),
+    ("payload-pack", "生成 payload.bin (OTA payload)"),
 ];
 
 fn print_usage() {
@@ -70,6 +71,7 @@ fn main() {
         "img2simg" => cmds::img2simg::run(rest),
         "simg2img" => cmds::simg2img::run(rest),
         "payload" => cmds::payload::run(rest),
+        "payload-pack" | "payloadpack" => cmds::payloadpack::run(rest),
         _ => {
             eprint!("{}: '{}' is not a valid subcommand.\n", prog, cmd);
             print_usage();

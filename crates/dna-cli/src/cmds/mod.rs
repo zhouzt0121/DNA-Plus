@@ -14,3 +14,4 @@ pub mod lpmake;
 pub mod img2simg;
 pub mod simg2img;
 pub mod payload;
+pub mod payloadpack;
