@@ -60,7 +60,7 @@ Inspect the current architecture and define a small, documented plugin interface
 files: crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, Cargo.toml
 Design and implement a minimal interactive terminal mode for discovering and running existing DNA+ commands. Preserve all current non-interactive CLI behavior. Support clean exit, help, and useful error reporting. Add tests for command selection and invalid input, and verify on Windows, Linux, and Android-compatible builds where applicable. Record results in `docs/AGENT_LOG.md`.
 
-## [ ] android-app-plan: Define Android app architecture and milestones
+## [x] android-app-plan: Define Android app architecture and milestones
 files: crates/dna-jni/src/lib.rs, Cargo.toml, README.md
 Based on the original DNA+ goal, inspect current JNI/core capabilities and write an implementation plan for an Android app using COUI-Kit. Cover Android 12+, Root and non-Root modes, permission boundaries, JNI/API design, build setup, and test strategy. Do not claim the app is implemented; identify prerequisites and split implementation into small follow-up tasks. Record the plan in `docs/AGENT_LOG.md`.
 
