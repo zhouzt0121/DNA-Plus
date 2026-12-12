@@ -36,7 +36,7 @@ Fix the Windows failure in `cmds::mkerofs::tests::mkerofs_roundtrip_via_cli`. No
 files: .github/workflows/*.yml, Cargo.toml, crates/**/Cargo.toml, crates/**/*.rs
 After the Windows mkerofs test fix, inspect the latest build workflow run. Identify any remaining failures in Linux, Windows, or Android arm64 jobs, fix their root causes without disabling tests or removing supported targets, and verify all three jobs. Record the failure cause and verification results in `docs/AGENT_LOG.md`.
 
-## [ ] retry-cli-mke2fs: Compile and integrate the ext4 image writer
+## [x] retry-cli-mke2fs: Compile and integrate the ext4 image writer
 files: crates/dna-core/src/ext4/*.rs, crates/dna-core/src/mke2fs.rs, crates/dna-core/src/fstree.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs, crates/dna-cli/src/cmds/mke2fs.rs
 The previous `cli-mke2fs` task failed after 6 rounds. First inspect the existing ext4 writer and its test/build errors. Fix and compile the writer, then integrate it into `dna mke2fs`. Support the existing task's requested options and Android-style filesystem metadata handling; preserve sparse output support. Add CLI tests that build an image from a temporary directory and extract it back, comparing file contents and relevant metadata. Run focused tests and the full workspace tests. Do not remove tests or silently drop requested options. Record the root cause and results in `docs/AGENT_LOG.md`.
 

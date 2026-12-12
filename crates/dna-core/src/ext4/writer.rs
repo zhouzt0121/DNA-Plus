@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -196,10 +198,6 @@ pub fn plan_blocks_needed(tree: &crate::fstree::Tree, block_size: u32, inode_siz
 }
 
 fn xattr_index_name(full: &str) -> (u8, Vec<u8>) {
-    // ext4_xattr_index values: USER=1, POSIX_ACL_ACCESS=2,
-    // POSIX_ACL_DEFAULT=3, TRUSTED=4, LUSTRUST=5, SECURITY=6, SYSTEM=7.
-    // (Previously security./system. were mapped to 5/6, so readers
-    // resolved them to ""/"security." and lost the security. prefix.)
     let map: [(&str, u8); 4] = [
         ("user.", 1),
         ("trusted.", 4),
@@ -273,11 +271,6 @@ fn build_xattr_area(items: &[XattrItem], base: usize, total: usize, ea_block: bo
         let mut e = XattrEntry {
             name_len: it.name.len() as u8,
             name_index: it.index,
-            // EA block: e_value_offs is relative to the block start.
-            // In-inode: e_value_offs is relative to the first entry
-            // (i.e. area + header_len), NOT to the inode start.
-            // Previously this stored base+offset, which readers
-            // resolved far past the inode and read an empty value.
             value_offs: if ea_block {
                 offsets[i] as u16
             } else {
@@ -308,10 +301,8 @@ fn ea_block_hash(items: &[XattrItem]) -> u32 {
 }
 
 struct Allocator {
-    block_size: u32,
     first_data_block: u64,
     blocks_count: u64,
-    groups: u64,
     blocks_per_group: u64,
     block_bitmaps: Vec<Vec<u8>>,
     cursor: u64,
@@ -326,14 +317,6 @@ impl Allocator {
     }
     fn group_start(&self, g: usize) -> u64 {
         self.first_data_block + g as u64 * self.blocks_per_group
-    }
-    fn group_blocks(&self, g: usize) -> u64 {
-        let start = self.group_start(g);
-        if start >= self.blocks_count {
-            0
-        } else {
-            (self.blocks_count - start).min(self.blocks_per_group)
-        }
     }
     fn mark_used(&mut self, blk: u64) {
         if blk < self.first_data_block || blk >= self.blocks_count {
@@ -628,9 +611,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
         }
     }
     let needed_inodes: u32 = next_ino.max(12);
-    let used_inodes_total: u32 = needed_inodes;
-    let used_inodes_total = used_inodes_total - 1;
-    let _ = used_inodes_total;
 
     let mut groups = ceil_div(blocks_count.saturating_sub(first_data_block), blocks_per_group).max(1);
     {
@@ -693,10 +673,8 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
     };
 
     let mut alloc = Allocator {
-        block_size: bs,
         first_data_block,
         blocks_count,
-        groups,
         blocks_per_group,
         block_bitmaps: vec![vec![0u8; bs as usize]; groups as usize],
         cursor: first_data_block,
@@ -731,8 +709,7 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
         let _ = cur;
         layouts.push(GroupLayout { sb_block, gdt_start, block_bitmap: bb, inode_bitmap: ib, inode_table: it });
     }
-    for (g, l) in layouts.iter().enumerate() {
-        let _ = g;
+    for l in layouts.iter() {
         if let Some(sb) = l.sb_block {
             for b in sb..sb + 1 + gdt_blocks {
                 alloc.mark_used(b);
@@ -758,7 +735,7 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
     let mut shared_any = false;
 
     let mut inode_bitmaps: Vec<Vec<u8>> = vec![vec![0u8; bs as usize]; groups as usize];
-    let mut mark_inode = |bitmaps: &mut Vec<Vec<u8>>, ino: u32| {
+    let mark_inode = |bitmaps: &mut Vec<Vec<u8>>, ino: u32| {
         let idx = (ino - 1) as usize;
         let g = idx / ipg_u32 as usize;
         let within = idx % ipg_u32 as usize;
@@ -773,13 +750,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
     for &ino in ino_of.values() {
         mark_inode(&mut inode_bitmaps, ino);
     }
-    let inodes_used: u32 = inode_bitmaps
-        .iter()
-        .flat_map(|b| b.iter())
-        .map(|byte| byte.count_ones())
-        .sum::<u32>()
-        .min(inodes_count_u)
-        .max(11);
     let inodes_used_precise: u32 = {
         let mut c = 0u32;
         let mut seen = std::collections::HashSet::new();
@@ -790,7 +760,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
         c
     };
     let inodes_used = inodes_used_precise;
-    let _ = inodes_used;
 
     struct EaEntry { block: u64, items: Vec<XattrItem>, refcount: u32 }
     let mut ea_map: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -825,7 +794,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
         } else {
             tree.full_type_mode(node_idx)
         };
-        let _ = is_root;
         let mut inode = Inode::default();
         inode.mode = full_mode as u16;
         inode.uid = if is_lostfound && lostfound_idx.is_none() { o.lost_found_uid } else { node.uid };
@@ -838,11 +806,24 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
         inode.flags = 0;
         inode.generation = 0;
 
-        let raw_xattrs: Vec<(String, Vec<u8>)> = if is_lostfound && lostfound_idx.is_none() {
+        let mut raw_xattrs: Vec<(String, Vec<u8>)> = if is_lostfound && lostfound_idx.is_none() {
             o.lost_found_xattrs.clone()
         } else {
             node.xattrs.clone()
         };
+        if !is_lostfound {
+            // Union xattrs across hard-link group (canonical node may be
+            // a different name than the one carrying the xattr).
+            for (other_idx, other) in tree.nodes.iter().enumerate() {
+                if other_idx != node_idx && resolve(tree, other_idx) == node_idx {
+                    for xa in &other.xattrs {
+                        if !raw_xattrs.iter().any(|(k, _)| k == &xa.0) {
+                            raw_xattrs.push(xa.clone());
+                        }
+                    }
+                }
+            }
+        }
         let xitems = prepare_xattrs(&raw_xattrs);
 
         let mut iblocks_sectors: u64 = 0;
@@ -876,10 +857,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
                 let mut blocks_data: Vec<Vec<u8>> = Vec::new();
                 let mut cur: Vec<u8> = vec![0u8; bs as usize];
                 let mut cur_used: usize = 0;
-                let mut first_in_block = true;
-                let mut flush = |cur: &mut Vec<u8>, blocks_data: &mut Vec<Vec<u8>>| {
-                    blocks_data.push(std::mem::replace(cur, vec![0u8; bs as usize]));
-                };
                 for (cino, ftype, name) in &entries {
                     let need = align8(8 + name.len());
                     if cur_used + need > bs as usize && cur_used > 0 {
@@ -898,11 +875,9 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
                         };
                         let rl = (bs as usize - last_off) as u16;
                         cur[last_off + 4..last_off + 6].copy_from_slice(&rl.to_le_bytes());
-                        flush(&mut cur, &mut blocks_data);
+                        blocks_data.push(std::mem::replace(&mut cur, vec![0u8; bs as usize]));
                         cur_used = 0;
-                        first_in_block = true;
                     }
-                    let _ = first_in_block;
                     let e = OnDiskDirEntry {
                         inode: *cino,
                         rec_len: need as u16,
@@ -913,15 +888,12 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
                     let eb = e.to_bytes(true);
                     cur[cur_used..cur_used + eb.len()].copy_from_slice(&eb);
                     cur_used += need;
-                    first_in_block = false;
                 }
                 {
                     let last_off = {
                         let mut off = 0usize;
                         let mut last = 0usize;
-                        if cur_used == 0 {
-                            0
-                        } else {
+                        if cur_used != 0 {
                             loop {
                                 let rl = u16::from_le_bytes([cur[off + 4], cur[off + 5]]) as usize;
                                 if rl == 0 { break; }
@@ -931,6 +903,8 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
                                 if off >= bs as usize { break; }
                             }
                             last
+                        } else {
+                            0
                         }
                     };
                     if cur_used == 0 {
@@ -953,11 +927,7 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
                 }
                 let mut logical_blocks: Vec<(u32, u64)> = Vec::new();
                 for (li, bd) in blocks_data.iter().enumerate() {
-                    let blk = {
-                        let mut ctx = Ctx { bs, alloc: &mut alloc, writes: &mut writes, per_leaf };
-                        let b = ctx.alloc.alloc()?;
-                        b
-                    };
+                    let blk = alloc.alloc()?;
                     writes.push(PendingWrite { block: blk, data: bd.clone() });
                     logical_blocks.push((li as u32, blk));
                     iblocks_sectors += (bs / 512) as u64;
@@ -1235,10 +1205,6 @@ pub fn write_image(tree: &crate::fstree::Tree, out: &Path, o: &WriteOptions) -> 
     let r_blocks = ((blocks_count as f64) * o.geometry.reserved_percent / 100.0) as u64;
 
     let mut used_dirs: Vec<u64> = vec![0; groups as usize];
-    for (_, ino_ref, _) in &inode_entries {
-        if ino_ref.is_dir() {
-        }
-    }
     for (ino, inode_ref, _) in &inode_entries {
         if inode_ref.is_dir() {
             let g = ((*ino - 1) as u64 / ipg) as usize;
@@ -1429,7 +1395,6 @@ fn o_lost_found_mode(o: &WriteOptions) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn scan_opts() -> crate::fstree::ScanOptions {
         crate::fstree::ScanOptions {
@@ -1589,9 +1554,6 @@ mod tests {
         let o2 = find_in_dir(&reader, 2, "linkcopy");
         assert_eq!(o1, o2);
 
-        // Symlinks are only created on Unix in build_src (cfg(unix)
-        // above); looking them up unconditionally made this test
-        // fail on Windows even though the writer code is fine.
         #[cfg(unix)]
         {
             let s_ino = find_in_dir(&reader, 2, "shortlink");
@@ -1617,10 +1579,20 @@ mod tests {
         assert_eq!(fb, sb_free_blocks);
         assert_eq!(fi, sb.free_inodes_count as u64);
 
+        // ext4::extract writes to <outdir>/<image-basename>/ + config/,
+        // not directly into <outdir>/ (see extract.rs tests).
         let outd = tempfile::tempdir().unwrap();
         crate::ext4::extract::extract(&img, outd.path()).unwrap();
-        assert_eq!(std::fs::read(outd.path().join("big.bin")).unwrap().len(), 1024 * 1024);
-        assert_eq!(std::fs::read(outd.path().join("dir/inner.txt")).unwrap(), b"inner");
+        let mut root: Option<std::path::PathBuf> = None;
+        for e in std::fs::read_dir(outd.path()).unwrap() {
+            let e = e.unwrap();
+            if e.file_name() != "config" {
+                root = Some(e.path());
+            }
+        }
+        let root = root.expect("extracted root");
+        assert_eq!(std::fs::read(root.join("big.bin")).unwrap().len(), 1024 * 1024);
+        assert_eq!(std::fs::read(root.join("dir/inner.txt")).unwrap(), b"inner");
     }
 
     #[test]
