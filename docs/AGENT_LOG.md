@@ -45,3 +45,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-12 09:46 desktop-skeleton done in 6 round(s) by bailu-2.9-preview: Slint desktop app skeleton
 - 2026-12-12 16:30 erofs-lz4hc done in 2 round(s) by bailu-2.9-preview: Real LZ4HC encoder + big pclusters for mkerofs (images are ~20% bigger than stock)
 - 2026-12-12 17:04 pack-cmds done in 2 round(s) by bailu-2.9-preview: Rust ports of the user's dna_pack.sh and dna_super.sh, plus lpdump
+- 2026-12-12 17:09 android-pack-cmds done in 2 round(s) by bailu-2.9-preview: Android app uses packproj / mksuper / lpdump (after pack-cmds)

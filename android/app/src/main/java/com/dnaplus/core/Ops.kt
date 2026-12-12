@@ -165,30 +165,16 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
                 if (!ok) sh.rm(img)
                 if (o.resize && sh.exists(img)) { log("> 开始压缩：$i.img <ext4>"); exec("$dna resize2fs -M ${q(img)}") }
             } else {
-                // Per user's dna_pack.sh: mount-point calibrated from fs_config (_a/_b), non-ASCII
-                // file_contexts lines dropped, 64K pclusters, temp image then .bak swap.
-                val base = i.removeSuffix("_a").removeSuffix("_b")
-                val mnt = if (sh.ok("grep -q ${q("^$i/")} ${q(fs)}")) i
-                    else if (sh.ok("grep -q ${q("^$base/")} ${q(fs)}")) base else i
-                val fc2 = "$dro/config/.${i}_fc.ascii"
-                sh.ok("LC_ALL=C grep -v \"$(printf '[\\200-\\377]')\" ${q(fc)} > ${q(fc2)}; true")
-                val skipped = sh.out("LC_ALL=C grep -c \"$(printf '[\\200-\\377]')\" ${q(fc)}")?.trim()?.toIntOrNull() ?: 0
-                if (skipped > 0) log("> 已跳过 $skipped 行含非 ASCII 字符的 contexts")
-                val tmp = "$out/.$i.new.img"
-                sh.rm(tmp)
-                log("> 正在合成：$i.img <erofs ${o.compress},${o.level} -C65536 mount-point=$mnt>")
+                log("> 正在合成：$i.img <erofs ${o.compress},${o.level} -C65536>")
                 val t0 = System.currentTimeMillis()
-                val ok = exec("$dna mkerofs -z${o.compress},${o.level} -C 65536 -T 1230768000 --mount-point=$mnt " +
-                    "--fs-config-file=${q(fs)} --file-contexts=${q(fc2)} ${q(tmp)} ${q("$dro/$i")}")
-                sh.rm(fc2)
-                if (!ok || !sh.ok("[ -s ${q(tmp)} ]")) sh.rm(tmp)
-                else {
-                    if (sh.exists(img)) sh.ok("mv -f ${q(img)} ${q("$img.bak")}")
-                    sh.ok("mv -f ${q(tmp)} ${q(img)}")
-                    val sz = sh.out("stat -c %s ${q(img)}")?.trim()?.toLongOrNull() ?: 0L
-                    if (sz % 4096 != 0L) log("> 警告：$i.img 大小 $sz 未按 4096 对齐")
-                    log("> 用时 ${(System.currentTimeMillis() - t0) / 1000}s，大小 ${"%.1f".format(sz / 1048576.0)} MB")
+                val ok = exec("$dna packproj ${q(dro)} --out ${q(out)} -z ${o.compress},${o.level} -C 65536 ${q(i)}")
+                if (!ok || !sh.exists(img)) {
+                    if (sh.exists(img)) sh.rm(img)
+                    log("> 打包失败！请将 log 发送开发者修复！")
+                    continue
                 }
+                val sz = sh.size(img)
+                log("> 用时 ${(System.currentTimeMillis() - t0) / 1000}s，大小 ${"%.1f".format(sz / 1048576.0)} MB")
             }
             if (!sh.exists(img)) { log("> 打包失败！请将 log 发送开发者修复！"); continue }
             postProcess(img, o.sparse, o.zstd, o.zstdLevel)
@@ -215,75 +201,20 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
     fun mksuper(images: List<String>, o: MkSuperOptions) {
         ensureOut()
         val superSize = (o.sizeGb * 1024 * 1024 * 1024).toLong()
-        val ab = o.type == "AB" || o.type == "VAB"
-        val args = StringBuilder("--metadata-size 65536 --super-name super ")
-        if (o.sparse) args.append("--sparse ")
-        var groupA = 0L; var groupB = 0L
-        val done = HashSet<String>()
-        val misaligned = ArrayList<String>()
-        for (i in images) {
-            if (sh.exists("$pro/$i") && gettype("$pro/$i") == "sparse") {
-                log("> 转换为 raw：$i")
-                exec("$dna simg2img ${q("$pro/$i")} ${q("$pro/$i.r")}")
-                if (sh.exists("$pro/$i.r")) { sh.rm("$pro/$i"); sh.ok("mv ${q("$pro/$i.r")} ${q("$pro/$i")}") }
-            }
-            val image = i.substringAfterLast('/').removeSuffix(".img").removeSuffix("_a").removeSuffix("_b")
-            if (!done.add(image)) continue
-            val g = o.group
-            if (ab) {
-                val a = "$pro/${image}_a.img"; val b = "$pro/${image}_b.img"
-                if (sh.exists(a) && sh.exists(b)) {
-                    val sa = sh.size(a); val sb = sh.size(b)
-                    if (sa % 4096 != 0L) misaligned += "${image}_a"; if (sb % 4096 != 0L) misaligned += "${image}_b"
-                    groupA += sa; groupB += sb
-                    args.append("--partition ${image}_a:none:$sa:${g}_a --image ${image}_a=${q(a)} ")
-                    args.append("--partition ${image}_b:none:$sb:${g}_b --image ${image}_b=${q(b)} ")
-                } else {
-                    val p = "$pro/$image.img"
-                    if (i != "$image.img") sh.ok("mv ${q("$pro/$i")} ${q(p)}")
-                    val s = sh.size(p)
-                    if (s % 4096 != 0L) misaligned += image
-                    groupA += s; groupB += s
-                    args.append("--partition ${image}_a:none:$s:${g}_a --image ${image}_a=${q(p)} ")
-                    args.append("--partition ${image}_b:none:0:${g}_b ")
-                }
-            } else {
-                val p = "$pro/$image.img"
-                if (sh.exists(p)) {
-                    val s = sh.size(p); groupA += s
-                    if (s % 4096 != 0L) misaligned += image
-                    args.append("--partition $image:none:$s:$g --image $image=${q(p)} ")
-                }
-            }
-        }
-        // Per user's dna_super.sh: 4K alignment, payload limit (~10 MiB reserved), free-space check.
-        val maxPayload = superSize - 10L * 1024 * 1024
-        log("> 合计：${"%.1f".format(groupA / 1048576.0)} MB | 上限 ${"%.1f".format(maxPayload / 1048576.0)} MB | 余量 ${"%.1f".format((maxPayload - groupA) / 1048576.0)} MB")
-        if (groupA > maxPayload || groupB > maxPayload) { log("> 子分区合计超出 super 可用容量，请先精简分区"); return }
-        if (misaligned.isNotEmpty()) { log("> 以下镜像未按 4096 对齐：${misaligned.joinToString()}"); return }
-        val availKb = sh.out("df -k ${q(out)} | awk 'NR==2{print \$4}'")?.trim()?.toLongOrNull()
-        val needKb = (if (o.sparse) groupA else superSize) / 1024 + 131072
-        if (availKb != null && availKb < needKb) {
-            log("> 剩余空间不足：可用 ${"%.2f".format(availKb / 1048576.0)} GiB，至少需要 ${"%.2f".format(needKb / 1048576.0)} GiB"); return
-        }
-        args.append("--device super:$superSize ")
-        var groupSize = superSize / 2
-        if (o.type == "VAB" || groupA > groupSize || groupB > groupSize) groupSize = superSize
-        if (ab) {
-            args.append("--metadata-slots 3 --group ${o.group}_a:$groupSize --group ${o.group}_b:$groupSize ")
-        } else {
-            args.append("--metadata-slots 2 --group ${o.group}:$superSize ")
-        }
-        if (o.type == "VAB") args.append("--virtual-ab ")
         val target = "$out/super.img"
-        val tmp = "$out/.super.new.img"
-        sh.rm(tmp)
-        args.append("-F --output ${q(tmp)}")
+        val sparseArg = if (o.sparse) "--sparse " else ""
+        val parts = images.joinToString(" ") { q(it.removeSuffix(".img")) }
         log("> 正在合成：super.img")
         val t0 = System.currentTimeMillis()
-        if (!exec("$dna lpmake $args") || !sh.ok("[ -s ${q(tmp)} ]")) { sh.rm(tmp); log("> 打包失败，请将 log 发送开发者修复！"); return }
-        sh.rm(target); sh.ok("mv -f ${q(tmp)} ${q(target)}")
+        val ok = exec("$dna mksuper --type ${o.type} --size $superSize --group ${q(o.group)} ${sparseArg}--image-dir ${q(pro)} --out ${q(target)} $parts")
+        if (!ok || !sh.ok("[ -s ${q(target)} ]")) { log("> 打包失败，请将 log 发送开发者修复！"); return }
         log("> 合成完成：${"%.1f".format(sh.size(target) / 1048576.0)} MB，用时 ${(System.currentTimeMillis() - t0) / 1000}s")
+        if (!o.sparse) {
+            log("> super.img 信息：")
+            sh.out("$dna lpdump ${q(target)}")?.lines()?.forEach { line ->
+                if (line.isNotBlank()) log(line)
+            }
+        }
         if (o.zstd) {
             log("> 正在转换：super.img.zst <zstd>")
             exec("$dna zstd -f -T0 -${o.zstdLevel} ${q(target)} -o ${q("$out/super.img.zst")}")
@@ -291,7 +222,7 @@ class Ops(val sh: Shell, private val pro: String, private val dro: String, priva
         } else log("> 打包完成，文件位于：$out")
     }
 
-    fun mkpayload(images: List<String>) {
+    fun mkpld(images: List<String>) {
         ensureOut()
         log("> 正在打包：payload.bin")
         val ok = exec("$dna payloadpack ${q("$out/payload.bin")} " + images.joinToString(" ") { q("$pro/$it") })
