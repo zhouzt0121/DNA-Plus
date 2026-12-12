@@ -1131,7 +1131,7 @@ pub(crate) mod test_image {
             INLINE_CONTENT.len() as u64,
             FLAT_INLINE,
             0,
-            (ibody.len() / 4) as u16,
+            ((ibody.len() - 12) / 4 + 1) as u16,
         );
         let off = meta_off + (INLINE_NID as usize) * 32;
         img[off..off + 32].copy_from_slice(&ino.to_bytes());

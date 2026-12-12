@@ -49,8 +49,13 @@ impl Inode {
         self.mode & 0o170000 == 0o120000
     }
     /// Size of the inline xattr ibody area (0 when none).
+    /// erofs: sizeof(erofs_xattr_ibody_header) (12) + (i_xattr_icount - 1) * 4.
     pub fn xattr_ibody_size(&self) -> usize {
-        self.xattr_icount as usize * 4
+        if self.xattr_icount == 0 {
+            0
+        } else {
+            12 + (self.xattr_icount as usize - 1) * 4
+        }
     }
     /// Offset where inline tail / chunk indexes / map header start.
     pub fn tail_offset(&self) -> u64 {
