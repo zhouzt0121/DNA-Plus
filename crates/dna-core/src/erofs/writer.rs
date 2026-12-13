@@ -123,7 +123,7 @@ fn read_node_data(tree: &Tree, idx: usize) -> Result<Vec<u8>> {
                 return Ok(target.as_os_str().as_bytes().to_vec());
             }
             #[allow(unreachable_code)]
-            return Ok(target.to_string_lossy().into_owned().into_bytes());
+            return Ok(target.to_string_lossy().replace('\\', "/").into_bytes());
         }
         return Ok(Vec::new());
     }
@@ -969,14 +969,23 @@ mod tests {
             for e in std::fs::read_dir(d).unwrap() {
                 let e = e.unwrap();
                 let p = e.path();
-                let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                // Platform-independent key: join path components with
+                // `/` (never the host separator, `\` on Windows).
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 let ft = e.file_type().unwrap();
                 if ft.is_dir() {
                     out.insert(format!("{rel}/"), Vec::new());
                     walk(&p, base, out);
                 } else if ft.is_symlink() {
                     let t = std::fs::read_link(&p).unwrap();
-                    out.insert(format!("link:{rel}"), t.to_string_lossy().into_owned().into_bytes());
+                    let target = t.to_string_lossy().replace('\\', "/");
+                    out.insert(format!("link:{rel}"), target.into_bytes());
                 } else if ft.is_file() {
                     out.insert(rel, std::fs::read(&p).unwrap());
                 }
@@ -1005,12 +1014,15 @@ mod tests {
         std::fs::write(src.join("rand.bin"), pseudo_random(1024 * 1024, 0x1234)).unwrap();
         std::fs::write(src.join("tail.bin"), vec![b'A'; 5000]).unwrap();
         std::fs::write(src.join("empty"), b"").unwrap();
+        // Hard links work on Unix and Windows; create unconditionally so
+        // the hardcopy assertion is platform-independent (fstree dedupes
+        // via dev/ino on Unix and file-index on Windows).
+        std::fs::hard_link(src.join("dir1/hello.txt"), src.join("dir1/hardcopy.txt")).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("hello.txt", src.join("dir1/shortlink")).unwrap();
             let long_target = "a".repeat(80);
             std::os::unix::fs::symlink(&long_target, src.join("longlink")).unwrap();
-            std::fs::hard_link(src.join("dir1/hello.txt"), src.join("dir1/hardcopy.txt")).unwrap();
             let _ = std::process::Command::new("mknod")
                 .arg(src.join("null"))
                 .arg("c")
@@ -1082,8 +1094,11 @@ mod tests {
         assert_eq!(got.get("tail.bin").map(|v| v.len()), Some(5000));
         assert_eq!(got.get("big.bin").map(|v| v.len()), Some(3 * 1024 * 1024));
         assert_eq!(got.get("rand.bin").map(|v| v.len()), Some(1024 * 1024));
-        assert!(got.contains_key("link:longlink"));
-        assert!(got.contains_key("link:dir1/shortlink"));
+        #[cfg(unix)]
+        {
+            assert!(got.contains_key("link:longlink"));
+            assert!(got.contains_key("link:dir1/shortlink"));
+        }
         let many = got.keys().filter(|k| k.starts_with("many/f")).count();
         assert_eq!(many, 400);
     }

@@ -209,6 +209,56 @@ fn report_path(fs_path: &str) -> String {
     }
 }
 
+/// Windows hard-link identity: `(volume_serial, file_index)` for files
+/// with `nNumberOfLinks > 1`, else `None`. Std exposes no file-id on
+/// Windows, so this is the one place FFI is required; it lets the
+/// scanner dedupe hard-links on Windows exactly as it does via
+/// `(dev, ino)` on Unix, instead of assigning separate inodes (which
+/// broke ext4 hard-link round-trips: orig/linkcopy got different inos).
+#[cfg(windows)]
+fn windows_hardlink_key(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+        volume_serial_number: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let handle = file.as_raw_handle() as *mut std::ffi::c_void;
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+        volume_serial_number: 0,
+    };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 || info.number_of_links <= 1 {
+        return None;
+    }
+    let idx = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+    Some((info.volume_serial_number as u64, idx))
+}
+
 /// Compute `nlink` for every node in place:
 /// dirs = 2 + direct subdirs, regular files = in-tree hard-link count,
 /// everything else = 1.
@@ -421,6 +471,7 @@ impl<'a> Scanner<'a> {
                 .unwrap_or_default();
             let name = name_bytes(&fname);
             let name_str = String::from_utf8_lossy(&name).into_owned();
+            // In-image relative paths always use `/`, on every host OS.
             let child_rel = if rel.is_empty() {
                 name_str.clone()
             } else {
@@ -432,6 +483,7 @@ impl<'a> Scanner<'a> {
 
             let md = std::fs::symlink_metadata(&host_path)?;
             let ft = md.file_type();
+            let _ = ft;
             let (src_mode, kind) = classify(&md, &host_path)?;
             let src_mtime = source_mtime(&md);
 
@@ -457,7 +509,19 @@ impl<'a> Scanner<'a> {
                     }
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                if matches!(node.kind, Kind::File) {
+                    if let Some(key) = windows_hardlink_key(&host_path) {
+                        if let Some(&first) = self.seen_ino.get(&key) {
+                            node.link_target = Some(first);
+                        } else {
+                            self.seen_ino.insert(key, nodes.len());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = &md;
             }
@@ -508,11 +572,16 @@ fn classify(md: &std::fs::Metadata, host_path: &Path) -> Result<(u32, Kind)> {
     }
     #[allow(unreachable_code)]
     {
+        // Non-Unix hosts (Windows) have no permission bits to read:
+        // never derive modes from host metadata (e.g. readonly attr).
+        // Use platform-independent defaults; fs_config may override.
         if ft.is_dir() {
             Ok((0o755, Kind::Dir))
         } else if ft.is_symlink() {
             let target = std::fs::read_link(host_path)?;
-            Ok((0o777, Kind::Symlink(name_bytes(&target))))
+            // Normalize symlink targets to `/` separators inside images.
+            let target = target.to_string_lossy().replace('\\', "/");
+            Ok((0o777, Kind::Symlink(target.into_bytes())))
         } else {
             Ok((0o644, Kind::File))
         }
@@ -550,7 +619,7 @@ pub fn scan(src_dir: &Path, opts: &ScanOptions) -> Result<(Tree, ScanReport)> {
     let exclude_paths: Vec<String> = opts
         .exclude_paths
         .iter()
-        .map(|s| s.trim_matches('/').to_string())
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -714,6 +783,10 @@ mod tests {
             symlink("bin/sh", src.join("sh_link")).unwrap();
             fs::hard_link(src.join("bin/tool"), src.join("bin/tool2")).unwrap();
         }
+        #[cfg(windows)]
+        {
+            fs::hard_link(src.join("bin/tool"), src.join("bin/tool2")).unwrap();
+        }
 
         let fsconfig = dir.path().join("fs_config");
         fs::write(
@@ -786,6 +859,10 @@ mod tests {
         assert_eq!(f.uid, 0);
         assert_eq!(f.gid, 0);
         assert_eq!(f.mode & !0o7777, 0);
+        #[cfg(unix)]
+        assert_eq!(f.mode, 0o644);
+        #[cfg(not(unix))]
+        assert_eq!(f.mode, 0o644);
         assert_eq!(
             xattr(f, "security.selinux"),
             Some(b"u:object_r:system_file:s0\0".as_slice())
@@ -827,6 +904,16 @@ mod tests {
             assert_eq!(link.kind, Kind::Symlink(b"bin/sh".to_vec()));
 
             // Hard link: second occurrence points at the first, nlink 2.
+            let tool = by_path(&tree, "system/bin/tool");
+            let tool2 = by_path(&tree, "system/bin/tool2");
+            assert_eq!(tool.link_target, None);
+            let tool_idx = tree.nodes.iter().position(|n| n.path == "system/bin/tool").unwrap();
+            assert_eq!(tool2.link_target, Some(tool_idx));
+            assert_eq!(tool.nlink, 2);
+            assert_eq!(tool2.nlink, 2);
+        }
+        #[cfg(windows)]
+        {
             let tool = by_path(&tree, "system/bin/tool");
             let tool2 = by_path(&tree, "system/bin/tool2");
             assert_eq!(tool.link_target, None);

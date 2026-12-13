@@ -49,3 +49,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-13 desktop-pages (63a81c8) was finished by Bailu but lost: push rejected because it edited .github/workflows/build.yml. Agent now skips .github/ writes; re-queued.
 - 2026-12-13 15:32 mkerofs-speed done in 1 round(s) by bailu-2.9-preview: mkerofs is far too slow (lz4hc never finishes on a real vendor)
 - 2026-12-13 16:20 desktop-pages done in 1 round(s) by bailu-2.8-free: Slint desktop remaining pages
+- 2026-12-13 16:28 win-tests done in 1 round(s) by bailu-2.9-preview: Fix the two writer tests that fail on Windows
