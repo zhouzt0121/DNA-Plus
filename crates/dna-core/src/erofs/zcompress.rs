@@ -9,16 +9,25 @@
 //! * For every position we look for the largest input length `k` (in
 //!   lclusters) whose compressed size fits the pcluster budget
 //!   `P = max_pcluster_blocks` blocks and which saves at least one block
-//!   versus storing `k` blocks plain (`ceil(csize/blksz) < k`).  Compressed
-//!   size is (essentially) monotone in `k`, so the largest fitting `k` is
-//!   found with a binary search over `k`, reusing cached compressions, and
-//!   the final choice is verified explicitly.  If no `k >= 2` works, one
-//!   PLAIN lcluster (raw block) is emitted for that block.  This is the
-//!   fixed-output ("lz4_0padding" / compress-to-destSize style) packing
-//!   used by erofs-utils: each pcluster is filled with as much input as
-//!   fits the `P * blksz` output budget (see `-C <bytes>` in mkerofs,
-//!   which sets `max_pcluster_blocks = bytes / blksz`; values > 1 set
-//!   the BIG_PCLUSTER feature).
+//!   versus storing `k` blocks plain (`ceil(csize/blksz) < k`).  If no
+//!   `k >= 2` works, one PLAIN lcluster (raw block) is emitted for that
+//!   block.  This is the fixed-output ("lz4_0padding" /
+//!   compress-to-destSize style) packing used by erofs-utils: each
+//!   pcluster is filled with as much input as fits the `P * blksz`
+//!   output budget (see `-C <bytes>` in mkerofs, which sets
+//!   `max_pcluster_blocks = bytes / blksz`; values > 1 set the
+//!   BIG_PCLUSTER feature).
+//! * Speed (mkerofs-speed): LZ4HC uses a true single-pass
+//!   compress-to-destSize (`crate::lz4hc::compress_dest_size_cached`,
+//!   per-thread reused encoder state): one pass over the remaining
+//!   input finds how much fits the budget, the consumed length is
+//!   rounded down to a block boundary, and one exact-length second
+//!   pass produces the pcluster. That is at most two compressions per
+//!   pcluster instead of a binary search that recompressed (and
+//!   cloned) ever-larger prefixes. The other algorithms use an
+//!   exponential-probe + binary search bounded by the first
+//!   non-fitting probe (never compressing multi-megabyte prefixes
+//!   just to locate a 64 KiB pcluster), with no cache clones.
 //! * A compressed pcluster occupies exactly `ceil(csize/blksz)` blocks
 //!   (`<= P`).  With `zero_padding` the compressed bytes are right-aligned
 //!   in the pcluster (leading zeros), as EROFS `LZ4_0PADDING` /
@@ -50,7 +59,6 @@
 //! one allowed C exception), and LZMA is MicroLZMA (raw LZMA1 lc=3 lp=0
 //! pb=2, no end marker, first byte replaced by `!props`).
 
-use std::collections::HashMap;
 use std::io::Write as _;
 
 use crate::{DnaError, Result};
@@ -118,7 +126,6 @@ pub struct ZFile {
 impl ZFile {
     /// Adds `base_blkaddr` to every HEAD/PLAIN `di_u.blkaddr` in `meta`.
     pub fn relocate(&mut self, base_blkaddr: u32) {
-        // meta = 8-byte map header + 8 reserved bytes, then indexes.
         let mut off = 16usize;
         while off + 8 <= self.meta.len() {
             let advise = u16::from_le_bytes([self.meta[off], self.meta[off + 1]]);
@@ -140,12 +147,9 @@ impl ZFile {
 
 /// One emitted extent, before index/data serialisation.
 struct Extent {
-    /// Input length in lclusters (a tail partial block counts as one).
     input_lclusters: u32,
-    /// Blocks occupied in the output (1 for PLAIN).
     pblocks: u32,
     plain: bool,
-    /// Padded output bytes, exactly `pblocks << blkszbits` long.
     bytes: Vec<u8>,
 }
 
@@ -162,7 +166,7 @@ pub fn microlzma_encode(input: &[u8], level: u32, dict_size: u32) -> Result<Vec<
     if dict_size == 0 {
         return Err(DnaError::invalid("lzma dict_size must be > 0"));
     }
-    let _ = level; // preset choice does not affect the format; dict/lc/lp/pb do.
+    let _ = level;
     let mut opts = LzmaOptions::default();
     opts.dict_size = dict_size;
     opts.lc = 3;
@@ -179,7 +183,6 @@ pub fn microlzma_encode(input: &[u8], level: u32, dict_size: u32) -> Result<Vec<
     if out.is_empty() {
         return Err(DnaError::other("microlzma produced no output"));
     }
-    // props = (pb * 5 + lp) * 9 + lc = (2*5 + 0)*9 + 3 = 93.
     let props: u8 = ((2 * 5 + 0) * 9 + 3) as u8;
     out[0] = !props;
     Ok(out)
@@ -188,19 +191,13 @@ pub fn microlzma_encode(input: &[u8], level: u32, dict_size: u32) -> Result<Vec<
 fn compress_alg(alg: u8, input: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
     match alg {
         ALG_LZ4HC => {
-            // Real LZ4HC (hash chains), level 1-12, default 9.
             let lvl = level.unwrap_or(9);
             Ok(crate::lz4hc::compress(input, lvl))
         }
-        ALG_LZ4 => {
-            // Raw LZ4 block, no size prefix. An explicit level (as
-            // parsed from `-zlz4hc,<level>`, which maps to alg LZ4)
-            // selects the HC encoder; no level means fast LZ4.
-            match level {
-                Some(lvl) => Ok(crate::lz4hc::compress(input, lvl)),
-                None => Ok(lz4_flex::block::compress(input)),
-            }
-        }
+        ALG_LZ4 => match level {
+            Some(lvl) => Ok(crate::lz4hc::compress(input, lvl)),
+            None => Ok(lz4_flex::block::compress(input)),
+        },
         ALG_LZMA => {
             let lvl = level.unwrap_or(6).clamp(0, 9) as u32;
             microlzma_encode(input, lvl, LZMA_DICT_SIZE)
@@ -230,6 +227,136 @@ fn compress_alg(alg: u8, input: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
     }
 }
 
+/// HC level if this algorithm/level combo selects the HC encoder.
+fn hc_level(alg: u8, level: Option<i32>) -> Option<i32> {
+    match alg {
+        ALG_LZ4HC => Some(level.unwrap_or(9)),
+        ALG_LZ4 => level,
+        _ => None,
+    }
+}
+
+#[inline]
+fn ceil_blocks(len: usize, blksz: usize) -> u32 {
+    ((len + blksz - 1) / blksz) as u32
+}
+
+fn push_plain(extents: &mut Vec<Extent>, data: &[u8], start: usize, blksz: usize) {
+    let end = start.saturating_add(blksz).min(data.len());
+    let mut bytes = vec![0u8; blksz];
+    bytes[..end - start].copy_from_slice(&data[start..end]);
+    extents.push(Extent {
+        input_lclusters: 1,
+        pblocks: 1,
+        plain: true,
+        bytes,
+    });
+}
+
+fn push_compressed(
+    extents: &mut Vec<Extent>,
+    comp: &[u8],
+    k: u32,
+    pblocks: u32,
+    blksz: usize,
+    zero_padding: bool,
+) {
+    let total = pblocks as usize * blksz;
+    let mut bytes = vec![0u8; total];
+    if zero_padding {
+        let off = total - comp.len();
+        bytes[off..].copy_from_slice(comp);
+    } else {
+        bytes[..comp.len()].copy_from_slice(comp);
+    }
+    extents.push(Extent {
+        input_lclusters: k,
+        pblocks,
+        plain: false,
+        bytes,
+    });
+}
+
+/// Generic (non-destSize) search for the largest saving k at a
+/// position: exponential probing (1, 2, 4, ...) until the output
+/// exceeds the budget, then binary search in the bracket. Probe
+/// sizes are bounded by the first non-fitting probe, so no
+/// multi-megabyte prefix is ever compressed merely to fill one
+/// pcluster. Returns `(k, compressed, pblocks)`.
+fn find_generic(
+    data: &[u8],
+    start: usize,
+    pos_lc: u32,
+    remaining_lc: u32,
+    blksz: usize,
+    budget_bytes: usize,
+    alg: u8,
+    level: Option<i32>,
+) -> Result<Option<(u32, Vec<u8>, u32)>> {
+    if remaining_lc < 2 {
+        return Ok(None);
+    }
+    let get = |k: u32| -> Result<Vec<u8>> {
+        let end = ((pos_lc + k) as usize * blksz).min(data.len());
+        compress_alg(alg, &data[start..end], level)
+    };
+
+    let mut best: Option<(u32, Vec<u8>)> = None;
+    let mut hi: u32 = remaining_lc;
+    let mut probe: u32 = 1;
+    loop {
+        if probe > remaining_lc {
+            break;
+        }
+        let comp = get(probe)?;
+        if comp.len() <= budget_bytes {
+            let reached_end = probe == remaining_lc;
+            best = Some((probe, comp));
+            if reached_end {
+                break;
+            }
+            probe = probe.saturating_mul(2);
+        } else {
+            hi = probe - 1;
+            break;
+        }
+    }
+    let (mut k, mut comp) = match best {
+        Some(v) if v.0 >= 2 => v,
+        _ => return Ok(None),
+    };
+    // Binary search (k, hi] for the largest fitting length.
+    let mut lo = k + 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = get(mid)?;
+        if c.len() <= budget_bytes {
+            k = mid;
+            comp = c;
+            lo = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    // Verify saving; walk down in the rare non-saving case.
+    loop {
+        if k < 2 {
+            return Ok(None);
+        }
+        let pblocks = ceil_blocks(comp.len(), blksz);
+        if comp.len() <= budget_bytes && pblocks < k {
+            return Ok(Some((k, comp, pblocks)));
+        }
+        k -= 1;
+        if k < 2 {
+            return Ok(None);
+        }
+        comp = get(k)?;
+    }
+}
+
 /// Compresses one file. Returns `None` when the file is smaller than one
 /// block or when compression would not save at least one block overall
 /// (the caller then stores it uncompressed).
@@ -256,130 +383,174 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     let n_lclusters = ((data.len() + blksz - 1) / blksz) as u32;
     let budget = o.max_pcluster_blocks as usize;
     let budget_bytes = budget.saturating_mul(blksz);
+    let hc = hc_level(o.alg, o.level);
 
     let mut extents: Vec<Extent> = Vec::new();
     let mut pos_lc: u32 = 0;
+    let mut buf: Vec<u8> = Vec::new();
 
     while pos_lc < n_lclusters {
         let remaining = n_lclusters - pos_lc;
         let start = pos_lc as usize * blksz;
+        let remaining_bytes = data.len() - start;
 
-        // Cache compressions per k for this position; compressed size is
-        // monotone enough in k for a binary search on "fits the budget".
-        let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
-        let get_comp = |cache: &mut HashMap<u32, Vec<u8>>, k: u32| -> Result<Vec<u8>> {
-            if let Some(v) = cache.get(&k) {
-                return Ok(v.clone());
-            }
-            let end = ((pos_lc + k) as usize * blksz).min(data.len());
-            let comp = compress_alg(o.alg, &data[start..end], o.level)?;
-            cache.insert(k, comp.clone());
-            Ok(comp)
-        };
-
-        // Largest k in 1..=remaining whose compressed size fits the budget.
-        let mut best_fit: Option<u32> = None;
-        let (mut lo, mut hi) = (1u32, remaining);
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let comp = get_comp(&mut cache, mid)?;
-            if comp.len() <= budget_bytes {
-                best_fit = Some(mid);
-                lo = mid.saturating_add(1);
-            } else if mid == 0 {
-                break;
+        let mut handled = false;
+        if let Some(lvl) = hc {
+            // Single-pass destSize over the rest of the file: stops
+            // once the output budget is full, so incompressible tails
+            // are not scanned to EOF.
+            let consumed = crate::lz4hc::compress_dest_size_cached(
+                &data[start..],
+                budget_bytes,
+                lvl,
+                &mut buf,
+            );
+            if consumed >= remaining_bytes {
+                // Whole remainder fits the budget: `buf` is its exact
+                // compression (final pcluster, possibly with tail).
+                if remaining >= 2 && buf.len() <= budget_bytes {
+                    let pblocks = ceil_blocks(buf.len(), blksz);
+                    if pblocks < remaining {
+                        push_compressed(
+                            &mut extents,
+                            &buf,
+                            remaining,
+                            pblocks,
+                            blksz,
+                            o.zero_padding,
+                        );
+                        pos_lc = n_lclusters;
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    // Rare: fits but does not save (small remainder).
+                    match find_generic(
+                        data, start, pos_lc, remaining, blksz, budget_bytes, o.alg,
+                        o.level,
+                    )? {
+                        Some((k, comp, pblocks)) => {
+                            push_compressed(
+                                &mut extents, &comp, k, pblocks, blksz,
+                                o.zero_padding,
+                            );
+                            pos_lc += k;
+                        }
+                        None => {
+                            push_plain(&mut extents, data, start, blksz);
+                            pos_lc += 1;
+                        }
+                    }
+                    handled = true;
+                }
             } else {
-                hi = mid - 1;
-            }
-        }
-
-        // Verify the final choice: it must fit *and* save >= 1 block.
-        // If the largest fitting k does not save (e.g. a compressible
-        // prefix followed by random data inflates a big pcluster), walk
-        // down looking for a smaller saving k.
-        let mut chosen: Option<(u32, Vec<u8>, u32)> = None;
-        if let Some(mut k) = best_fit {
-            loop {
+                let mut k = (consumed / blksz) as u32;
                 if k < 2 {
-                    break;
+                    push_plain(&mut extents, data, start, blksz);
+                    pos_lc += 1;
+                    handled = true;
+                } else {
+                    let mut chosen: Option<(u32, u32)> = None;
+                    let mut tries = 0u32;
+                    while k >= 2 && tries < 16 {
+                        tries += 1;
+                        let want = k as usize * blksz;
+                        let c2 = crate::lz4hc::compress_dest_size_cached(
+                            &data[start..start + want],
+                            budget_bytes,
+                            lvl,
+                            &mut buf,
+                        );
+                        if c2 == want && buf.len() <= budget_bytes {
+                            let pblocks = ceil_blocks(buf.len(), blksz);
+                            if pblocks < k {
+                                chosen = Some((k, pblocks));
+                                break;
+                            }
+                        }
+                        k -= 1;
+                    }
+                    match chosen {
+                        Some((k, pblocks)) => {
+                            push_compressed(
+                                &mut extents, &buf, k, pblocks, blksz,
+                                o.zero_padding,
+                            );
+                            pos_lc += k;
+                        }
+                        None => {
+                            // Bounded retries exhausted (pathological
+                            // near-budget data): fall back to the
+                            // bracketed generic search for this spot.
+                            match find_generic(
+                                data, start, pos_lc, remaining, blksz,
+                                budget_bytes, o.alg, o.level,
+                            )? {
+                                Some((k, comp, pblocks)) => {
+                                    push_compressed(
+                                        &mut extents, &comp, k, pblocks, blksz,
+                                        o.zero_padding,
+                                    );
+                                    pos_lc += k;
+                                }
+                                None => {
+                                    push_plain(&mut extents, data, start, blksz);
+                                    pos_lc += 1;
+                                }
+                            }
+                        }
+                    }
+                    handled = true;
                 }
-                let comp = get_comp(&mut cache, k)?;
-                let pblocks = ((comp.len() + blksz - 1) / blksz) as u32;
-                if comp.len() <= budget_bytes && pblocks < k {
-                    chosen = Some((k, comp, pblocks));
-                    break;
-                }
-                k -= 1;
             }
         }
-
-        if let Some((k, comp, pblocks)) = chosen {
-            let total = pblocks as usize * blksz;
-            let mut bytes = vec![0u8; total];
-            if o.zero_padding {
-                // Right-align: leading zeros, compressed data at the end.
-                let off = total - comp.len();
-                bytes[off..].copy_from_slice(&comp);
-            } else {
-                bytes[..comp.len()].copy_from_slice(&comp);
+        if handled {
+            continue;
+        }
+        match find_generic(
+            data, start, pos_lc, remaining, blksz, budget_bytes, o.alg, o.level,
+        )? {
+            Some((k, comp, pblocks)) => {
+                push_compressed(&mut extents, &comp, k, pblocks, blksz, o.zero_padding);
+                pos_lc += k;
             }
-            extents.push(Extent {
-                input_lclusters: k,
-                pblocks,
-                plain: false,
-                bytes,
-            });
-            pos_lc += k;
-        } else {
-            // One PLAIN lcluster: raw block, zero padded to a full block.
-            let end = start.saturating_add(blksz).min(data.len());
-            let mut bytes = vec![0u8; blksz];
-            bytes[..end - start].copy_from_slice(&data[start..end]);
-            extents.push(Extent {
-                input_lclusters: 1,
-                pblocks: 1,
-                plain: true,
-                bytes,
-            });
-            pos_lc += 1;
+            None => {
+                push_plain(&mut extents, data, start, blksz);
+                pos_lc += 1;
+            }
         }
     }
 
     let nblocks: u32 = extents.iter().map(|e| e.pblocks).sum();
     if nblocks >= n_lclusters {
-        // Compression would not save at least one block overall.
         return Ok(None);
     }
     let big_pcluster = extents.iter().any(|e| !e.plain && e.pblocks > 1);
 
-    // Serialise data blocks and indexes.
     let mut out_data: Vec<u8> = Vec::with_capacity(nblocks as usize * blksz);
     let mut indexes: Vec<[u8; 8]> = Vec::with_capacity(n_lclusters as usize);
     let mut rel_blk: u32 = 0;
     for e in &extents {
         if e.plain {
             let mut di = [0u8; 8];
-            di[0..2].copy_from_slice(&TYPE_PLAIN.to_le_bytes()); // di_advise
-            di[2..4].copy_from_slice(&0u16.to_le_bytes()); // di_clusterofs
-            di[4..8].copy_from_slice(&rel_blk.to_le_bytes()); // di_u.blkaddr
+            di[0..2].copy_from_slice(&TYPE_PLAIN.to_le_bytes());
+            di[2..4].copy_from_slice(&0u16.to_le_bytes());
+            di[4..8].copy_from_slice(&rel_blk.to_le_bytes());
             indexes.push(di);
         } else {
             let k = e.input_lclusters;
-            // HEAD1.
             let mut di = [0u8; 8];
             di[0..2].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
             di[2..4].copy_from_slice(&0u16.to_le_bytes());
             di[4..8].copy_from_slice(&rel_blk.to_le_bytes());
             indexes.push(di);
-            // NONHEAD lclusters.
             for j in 1..k {
                 let mut di = [0u8; 8];
                 di[0..2].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
-                di[2..4].copy_from_slice(&0u16.to_le_bytes()); // clusterofs
+                di[2..4].copy_from_slice(&0u16.to_le_bytes());
                 let delta0: u16 = if j == 1 && big_pcluster && e.pblocks > 1 {
                     LI_D0_CBLKCNT | (e.pblocks as u16)
                 } else if j >= LI_D0_CBLKCNT as u32 {
-                    // Avoid aliasing the CBLKCNT flag (see erofs-utils).
                     LI_D0_CBLKCNT - 1
                 } else {
                     j as u16
@@ -396,15 +567,12 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
     debug_assert_eq!(indexes.len() as u32, n_lclusters);
     debug_assert_eq!(out_data.len(), nblocks as usize * blksz);
 
-    // Map header: h_fragmentoff=0, h_advise, h_algorithmtype, h_clusterbits=0,
-    // then 8 reserved zero bytes.
     let advise: u16 = if big_pcluster { ADVISE_BIG_PCLUSTER_1 } else { 0 };
     let mut meta = vec![0u8; 16];
-    meta[0..4].copy_from_slice(&0u32.to_le_bytes()); // h_fragmentoff
-    meta[4..6].copy_from_slice(&advise.to_le_bytes()); // h_advise
-    meta[6] = disk_alg(o.alg) & 0xf; // h_algorithmtype (head1 alg in low nibble)
-    meta[7] = 0; // h_clusterbits = 0 (lcluster size == block size)
-    // meta[8..16] reserved zero bytes.
+    meta[0..4].copy_from_slice(&0u32.to_le_bytes());
+    meta[4..6].copy_from_slice(&advise.to_le_bytes());
+    meta[6] = disk_alg(o.alg) & 0xf;
+    meta[7] = 0;
     for di in &indexes {
         meta.extend_from_slice(di);
     }
@@ -458,7 +626,6 @@ mod tests {
     }
 
     fn test_data() -> Vec<u8> {
-        // 300 KiB compressible, then 64 KiB random, then a 9000-byte tail.
         let mut v: Vec<u8> = (0..300 * 1024u32).map(|i| ((i * 7 + i / 251) & 0xff) as u8).collect();
         v.extend_from_slice(&random_bytes(64 * 1024, 0x1234_5678_9abc_def0));
         v.extend((0..9000u32).map(|i| ((i * 13 + 5) & 0xff) as u8));
@@ -484,13 +651,12 @@ mod tests {
         assert!(zf.data.len() as u64 == (zf.nblocks as u64) << BLKSZBITS);
         zf.relocate(1);
 
-        // Image: [fake 64-byte extended inode at 0][meta at 64] ... data at block 1.
         let mut img = vec![0u8; BLKSZ];
         img[64..64 + zf.meta.len()].copy_from_slice(&zf.meta);
         img.extend_from_slice(&zf.data);
         let reader = MemReader(img);
 
-        let mut sb_feature_incompat: u32 = 0x1; // ZERO_PADDING
+        let mut sb_feature_incompat: u32 = 0x1;
         if zf.big_pcluster {
             sb_feature_incompat |= 0x2;
         }
@@ -499,7 +665,7 @@ mod tests {
             inode_pos: 0,
             inode_isize: 64,
             xattr_isize: 0,
-            datalayout: 1, // COMPRESSED_FULL
+            datalayout: 1,
             size: original.len() as u64,
             blkszbits: BLKSZBITS,
             sb_feature_incompat,
@@ -525,7 +691,6 @@ mod tests {
                 let take = (m.m_llen as u64).min(remaining) as usize;
                 decoded.extend_from_slice(&raw[..take]);
             } else {
-                // Strip leading zero padding.
                 let mut inp = raw;
                 while inp.len() > 1 && inp[0] == 0 {
                     inp = &inp[1..];
@@ -555,7 +720,6 @@ mod tests {
                 roundtrip(alg, maxp, &data);
             }
         }
-        // LZ4 with an explicit level selects HC on disk as plain LZ4.
         for maxp in [1u32, 16u32] {
             roundtrip_level(ALG_LZ4, Some(9), maxp, &data);
             roundtrip_level(ALG_LZ4HC, Some(12), maxp, &data);
@@ -564,7 +728,6 @@ mod tests {
 
     #[test]
     fn lz4hc_smaller_than_fast_lz4() {
-        // Compressible data where hash-chain search beats single-candidate.
         let s: Vec<u8> = (0..200u32).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
         let mut data: Vec<u8> = Vec::new();
         data.extend_from_slice(&s);
@@ -594,7 +757,57 @@ mod tests {
             fast.nblocks
         );
         assert!(hc.big_pcluster, "16-block budget with compressible data should use big pclusters");
-        // And the HC output must roundtrip through the EROFS decompressor.
+        roundtrip(ALG_LZ4HC, 16, &data);
+    }
+
+    /// mkerofs-speed regression: 8 MiB of mixed vendor-like data via
+    /// the lz4hc pcluster path must finish well within budget in
+    /// release (< 5 s; the old binary-search path took minutes) and
+    /// roundtrip through the EROFS reader. Ignored in debug builds,
+    /// where unoptimised code cannot meet the budget.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn lz4hc_8mib_mixed_within_budget_and_roundtrips() {
+        let mut data: Vec<u8> = Vec::with_capacity(8 * 1024 * 1024);
+        // Text-like / config-like runs, repeated blobs, random spans
+        // and zero spans, interleaved like a vendor tree.
+        let mut seed = 0xabcd_1234_5678_9ef0u64;
+        while data.len() < 8 * 1024 * 1024 {
+            match (data.len() / (256 * 1024)) % 4 {
+                0 => {
+                    for i in 0..256 * 1024u32 {
+                        data.push(((i * 7 + i / 251 + (i >> 8)) & 0xff) as u8);
+                    }
+                }
+                1 => data.extend_from_slice(&random_bytes(256 * 1024, seed)),
+                2 => {
+                    let pat = random_bytes(1024, seed ^ 0x7777);
+                    for _ in 0..256 {
+                        data.extend_from_slice(&pat);
+                    }
+                }
+                _ => data.extend(std::iter::repeat(0u8).take(256 * 1024)),
+            }
+            seed = seed.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
+        }
+        data.truncate(8 * 1024 * 1024);
+        let opts = ZCompressOpts {
+            alg: ALG_LZ4HC,
+            level: Some(9),
+            blkszbits: BLKSZBITS,
+            max_pcluster_blocks: 16,
+            zero_padding: true,
+        };
+        let t0 = std::time::Instant::now();
+        let zf = compress_file(&data, &opts).unwrap();
+        let elapsed = t0.elapsed();
+        let zf = zf.expect("8 MiB mixed data must compress");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "lz4hc pcluster path too slow: {elapsed:?} for 8 MiB"
+        );
+        assert!(zf.big_pcluster, "-C 65536 (16 blocks) should use big pclusters");
+        // Full roundtrip through the existing EROFS reader/zmap path.
         roundtrip(ALG_LZ4HC, 16, &data);
     }
 
@@ -630,7 +843,7 @@ mod tests {
     fn microlzma_roundtrip() {
         let input = test_data();
         let enc = microlzma_encode(&input[..8192], 6, LZMA_DICT_SIZE).unwrap();
-        assert_eq!(enc[0], !93u8); // !props for lc=3 lp=0 pb=2
+        assert_eq!(enc[0], !93u8);
         let dec = decompress::decompress_with_dict(
             ALG_LZMA,
             &enc,
@@ -650,7 +863,6 @@ mod tests {
             nblocks: 0,
             big_pcluster: false,
         };
-        // idx0 HEAD blkaddr=5, idx1 NONHEAD deltas=(1,1), idx2 PLAIN blkaddr=7
         zf.meta[16..16 + 2].copy_from_slice(&TYPE_HEAD1.to_le_bytes());
         zf.meta[16 + 4..16 + 8].copy_from_slice(&5u32.to_le_bytes());
         zf.meta[24..24 + 2].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
@@ -684,12 +896,11 @@ mod tests {
             zero_padding: true,
         };
         let zf = compress_file(&data, &opts).unwrap().unwrap();
-        // header + 8 reserved + one index per lcluster
         let nlc = round_up(data.len(), BLKSZ) / BLKSZ;
         assert_eq!(zf.meta.len(), 16 + nlc * 8);
         assert_eq!(zf.meta[6], ALG_LZ4);
         assert_eq!(zf.meta[7], 0);
         assert!(zf.meta[8..16].iter().all(|&b| b == 0));
-        assert!(!zf.big_pcluster); // max_pcluster_blocks = 1
+        assert!(!zf.big_pcluster);
     }
 }

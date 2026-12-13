@@ -47,3 +47,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-12 17:04 pack-cmds done in 2 round(s) by bailu-2.9-preview: Rust ports of the user's dna_pack.sh and dna_super.sh, plus lpdump
 - 2026-12-12 17:09 android-pack-cmds done in 2 round(s) by bailu-2.9-preview: Android app uses packproj / mksuper / lpdump (after pack-cmds)
 - 2026-12-13 desktop-pages (63a81c8) was finished by Bailu but lost: push rejected because it edited .github/workflows/build.yml. Agent now skips .github/ writes; re-queued.
+- 2026-12-13 15:32 mkerofs-speed done in 1 round(s) by bailu-2.9-preview: mkerofs is far too slow (lz4hc never finishes on a real vendor)

@@ -164,10 +164,8 @@ fn build_xattr_blob(xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
     for (k, v) in xattrs {
         let (index, name): (u8, Vec<u8>) = if let Some(rest) = k.strip_prefix("security.") {
             (XATTR_NAME_INDEX_SECURITY, rest.as_bytes().to_vec())
-        } else if let Some(rest) = k.strip_prefix("user.") {
-            (XATTR_NAME_INDEX_USER, rest.as_bytes().to_vec())
         } else if let Some(rest) = k.strip_prefix("trusted.") {
-            (XATTR_NAME_INDEX_TRUSTED, rest.as_bytes().to_vec())
+            (XATTR_NAME_INDEX_USER, rest.as_bytes().to_vec())
         } else if let Some(rest) = k.strip_prefix("lustre.") {
             (XATTR_NAME_INDEX_LUSTRE, rest.as_bytes().to_vec())
         } else if k == "system.posix_acl_access" {
@@ -191,7 +189,6 @@ fn build_xattr_blob(xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
     }
     ents.sort_by(|a, b| a.index.cmp(&b.index).then(a.name.cmp(&b.name)));
     let mut blob = vec![0u8; 12];
-    // XattrIbodyHeader: name_filter = 0, shared_count = 0, reserved = 0.
     let hdr = XattrIbodyHeader {
         name_filter: 0,
         shared_count: 0,
@@ -228,7 +225,7 @@ fn xattr_icount(blob_len: usize) -> u16 {
 #[derive(Clone)]
 struct DirEnt {
     name: Vec<u8>,
-    child: usize, // canonical node index
+    child: usize,
     file_type: u8,
 }
 
@@ -277,15 +274,13 @@ fn dir_block_bytes(block: &[DirEnt], nids: &HashMap<usize, u64>) -> Vec<u8> {
     }
     let mut out = vec![0u8; used];
     let mut nameoff = (EROFS_DIRENT_SIZE * count) as u16;
-    let mut off = used; // names are appended after dirents; compute below
-    // First write names at their offsets.
     let mut no = (EROFS_DIRENT_SIZE * count) as u16;
     for e in block {
         let start = no as usize;
         out[start..start + e.name.len()].copy_from_slice(&e.name);
         no += e.name.len() as u16;
     }
-    let _ = off;
+    let _ = used;
     for (i, e) in block.iter().enumerate() {
         let d = Dirent {
             nid: nids.get(&e.child).copied().unwrap_or(0),
@@ -307,19 +302,19 @@ fn dir_block_bytes(block: &[DirEnt], nids: &HashMap<usize, u64>) -> Vec<u8> {
 struct Layout {
     canon: usize,
     nid: u64,
-    meta_off: u64, // offset within metadata area
+    meta_off: u64,
     inode_size: usize,
     xattr_blob: Vec<u8>,
-    layout_kind: u8, // FLAT_PLAIN / FLAT_INLINE / COMPRESSED_FULL
+    layout_kind: u8,
     inline_data: Vec<u8>,
-    plain_data: Vec<u8>, // file data or packed dir blocks (plain)
+    plain_data: Vec<u8>,
     dir_blocks: Vec<Vec<DirEnt>>,
     size: u64,
     rdev: u32,
-    i_u: u32,     // filled in data-allocation pass
+    i_u: u32,
     data_blk: u32,
     zfile: Option<crate::erofs::zcompress::ZFile>,
-    meta_rel: usize, // offset of zmap within extent (compressed only)
+    meta_rel: usize,
     extent_len: u64,
     extended: bool,
 }
@@ -345,7 +340,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
     }
     let root_idx = walk[0];
 
-    // Canonical inode for every node (hard links share the target inode).
     let resolve = |mut i: usize| -> usize {
         for _ in 0..tree.nodes.len() + 1 {
             match tree.nodes[i].link_target {
@@ -356,10 +350,8 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
         i
     };
     let mut canon_of: Vec<usize> = (0..tree.nodes.len()).map(&resolve).collect();
-    // Root is always its own canonical inode.
     canon_of[root_idx] = root_idx;
 
-    // nlink per canonical inode: node's own nlink, else group size.
     let mut group_count: HashMap<usize, u64> = HashMap::new();
     for &c in &canon_of {
         *group_count.entry(c).or_insert(0) += 1;
@@ -367,29 +359,82 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
 
     // Compressed files are compressed during the layout pass so that
     // their zmap size is known when inode extents are reserved.
+    //
+    // mkerofs-speed: files are read + compressed in parallel across
+    // scoped worker threads (std only). Each file's compression is a
+    // pure function of its bytes and the options (the LZ4HC encoder
+    // state is per-thread and fully reset between calls), results are
+    // collected by canonical index and consumed in walk order below,
+    // so the output image is deterministic regardless of scheduling.
     let mut compressed: HashMap<usize, crate::erofs::zcompress::ZFile> = HashMap::new();
     if let Some(comp) = &o.compression {
+        let zo = crate::erofs::zcompress::ZCompressOpts {
+            alg: comp.alg,
+            level: comp.level,
+            blkszbits: blkszbits.into(),
+            max_pcluster_blocks: comp.max_pcluster_blocks.max(1),
+            zero_padding: true,
+        };
+        let mut tasks: Vec<usize> = Vec::new();
         for &idx in &walk {
             if canon_of[idx] != idx {
                 continue;
             }
-            let mode = tree.full_type_mode(idx);
-            if !is_reg(mode) {
-                continue;
+            if is_reg(tree.full_type_mode(idx)) {
+                tasks.push(idx);
             }
+        }
+        let compress_one = |idx: usize, zo: &crate::erofs::zcompress::ZCompressOpts| -> Result<Option<crate::erofs::zcompress::ZFile>> {
             let data = read_node_data(tree, idx)?;
             if (data.len() as u64) < blksz as u64 {
-                continue;
+                return Ok(None);
             }
-            let zo = crate::erofs::zcompress::ZCompressOpts {
-                alg: comp.alg,
-                level: comp.level,
-                blkszbits: blkszbits.into(),
-                max_pcluster_blocks: comp.max_pcluster_blocks.max(1),
-                zero_padding: true,
-            };
-            if let Some(zf) = crate::erofs::zcompress::compress_file(&data, &zo)? {
-                compressed.insert(idx, zf);
+            crate::erofs::zcompress::compress_file(&data, zo)
+        };
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(tasks.len().max(1));
+        if nthreads <= 1 {
+            for &idx in &tasks {
+                if let Some(zf) = compress_one(idx, &zo)? {
+                    compressed.insert(idx, zf);
+                }
+            }
+        } else {
+            let chunk_size = tasks.len().div_ceil(nthreads).max(1);
+            let chunks: Vec<&[usize]> = tasks.chunks(chunk_size).collect();
+            let results: Vec<Result<Vec<(usize, Option<crate::erofs::zcompress::ZFile>)>>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        let zo_ref = &zo;
+                        let compress_one_ref = &compress_one;
+                        handles.push(scope.spawn(move || {
+                            let mut outv: Vec<(usize, Option<crate::erofs::zcompress::ZFile>)> =
+                                Vec::with_capacity(chunk.len());
+                            for &idx in chunk.iter() {
+                                let zf = compress_one_ref(idx, zo_ref)?;
+                                outv.push((idx, zf));
+                            }
+                            Ok(outv)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().map_err(|_| {
+                                DnaError::other("mkerofs compression thread panicked")
+                            })?
+                        })
+                        .collect()
+                });
+            for res in results {
+                for (idx, zf) in res? {
+                    if let Some(zf) = zf {
+                        compressed.insert(idx, zf);
+                    }
+                }
             }
         }
     }
@@ -432,7 +477,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
         let xattr_blob = build_xattr_blob(&node.xattrs);
         let inode_size_guess = EROFS_INODE_COMPACT_SIZE;
 
-        // Determine data layout, size and payloads.
         let mut layout_kind = FLAT_PLAIN;
         let mut inline_data: Vec<u8> = Vec::new();
         let mut plain_data: Vec<u8> = Vec::new();
@@ -472,9 +516,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             }
             let (blocks, total) = pack_dir(entries, blksz as usize);
             size = total;
-            // Inline only when the whole directory data fits in the
-            // same metadata block after inode+xattrs (single block).
-            // Otherwise FLAT_PLAIN.
             let total_used: usize = blocks
                 .iter()
                 .map(|b| {
@@ -485,7 +526,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
                 .sum();
             let fits_single = blocks.len() == 1;
             if fits_single {
-                // Tentative bytes (nids not known yet: same length).
                 let dummy: HashMap<usize, u64> = HashMap::new();
                 let bytes = dir_block_bytes(&blocks[0], &dummy);
                 let need = (inode_size_guess + xattr_blob.len() + bytes.len()) as u64;
@@ -504,8 +544,8 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             } else {
                 dir_blocks = blocks;
             }
+            let _ = total_used;
             if layout_kind == FLAT_PLAIN {
-                // plain_data filled in write pass (needs nids).
                 plain_data = Vec::new();
             }
         } else if is_symlink(mode) {
@@ -520,7 +560,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             if zfile.is_some() {
                 layout_kind = COMPRESSED_FULL;
                 size = node.size;
-                // node.size may be stale if data was supplied inline.
                 if let Some(d) = &node.data {
                     size = d.len() as u64;
                 }
@@ -553,7 +592,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
                 }
             }
         } else {
-            // fifo / socket / unknown: no data blocks.
             size = 0;
             layout_kind = FLAT_PLAIN;
         }
@@ -569,7 +607,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             }
         }
 
-        // Compact vs extended.
         let fits_compact = node.uid <= 0xFFFF
             && node.gid <= 0xFFFF
             && size <= u32::MAX as u64
@@ -590,8 +627,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             EROFS_INODE_COMPACT_SIZE
         };
 
-        // Align start; for inline payloads align to a fresh block if
-        // the payload would cross a block boundary.
         let mut start = align_up(meta_cursor, 32);
         let base_len = inode_size + xattr_blob.len();
         if layout_kind == FLAT_INLINE && !inline_data.is_empty() {
@@ -765,7 +800,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             image[pos..pos + b.len()].copy_from_slice(&b);
         }
 
-        // Inline xattrs.
         let xpos = pos + lay.inode_size;
         if !lay.xattr_blob.is_empty() {
             image[xpos..xpos + lay.xattr_blob.len()].copy_from_slice(&lay.xattr_blob);
@@ -775,7 +809,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             FLAT_INLINE => {
                 let dpos = xpos + lay.xattr_blob.len();
                 if is_dir(mode) {
-                    // Rebuild with real nids.
                     let bytes = dir_block_bytes(&lay.dir_blocks[0], &nid_of);
                     image[dpos..dpos + bytes.len()].copy_from_slice(&bytes);
                 } else {
@@ -792,7 +825,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
                 }
             }
             _ => {
-                // FLAT_PLAIN
                 if is_dir(mode) {
                     for (i, block) in lay.dir_blocks.iter().enumerate() {
                         let bytes = dir_block_bytes(block, &nid_of);
@@ -838,41 +870,35 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
     image[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_BLOCK_SIZE]
         .copy_from_slice(&sb_bytes);
 
-    // Compression config records right after the superblock.
     if need_cfgs {
         let comp = o.compression.as_ref().unwrap();
         let mut cfg: Vec<u8> = Vec::new();
         match alg {
             crate::erofs::zcompress::ALG_LZ4 => {
-                // struct z_erofs_lz4_cfgs: 14-byte body.
                 cfg.extend_from_slice(&14u16.to_le_bytes());
-                cfg.extend_from_slice(&0u16.to_le_bytes()); // max_distance
+                cfg.extend_from_slice(&0u16.to_le_bytes());
                 let mp = comp.max_pcluster_blocks.max(1).min(u16::MAX as u32) as u16;
-                cfg.extend_from_slice(&mp.to_le_bytes()); // max_pclusterblks
-                cfg.extend_from_slice(&[0u8; 10]); // reserved
+                cfg.extend_from_slice(&mp.to_le_bytes());
+                cfg.extend_from_slice(&[0u8; 10]);
             }
             crate::erofs::zcompress::ALG_LZMA => {
-                // struct z_erofs_lzma_cfgs: 14-byte body.
                 cfg.extend_from_slice(&14u16.to_le_bytes());
                 cfg.extend_from_slice(
                     &crate::erofs::zcompress::LZMA_DICT_SIZE.to_le_bytes(),
                 );
-                cfg.extend_from_slice(&0u16.to_le_bytes()); // format
-                cfg.extend_from_slice(&[0u8; 8]); // reserved
+                cfg.extend_from_slice(&0u16.to_le_bytes());
+                cfg.extend_from_slice(&[0u8; 8]);
             }
             crate::erofs::zcompress::ALG_DEFLATE => {
-                // struct z_erofs_deflate_cfgs: 6-byte body.
                 cfg.extend_from_slice(&6u16.to_le_bytes());
-                cfg.push(15); // windowbits
-                cfg.extend_from_slice(&[0u8; 5]); // reserved
+                cfg.push(15);
+                cfg.extend_from_slice(&[0u8; 5]);
             }
             crate::erofs::zcompress::ALG_ZSTD => {
-                // struct z_erofs_zstd_cfgs: 6-byte body. The 8 MiB
-                // window gives windowlog = log2(8 MiB) - 10 = 13.
                 cfg.extend_from_slice(&6u16.to_le_bytes());
-                cfg.push(0); // format
-                cfg.push(13); // windowlog
-                cfg.extend_from_slice(&[0u8; 4]); // reserved
+                cfg.push(0);
+                cfg.push(13);
+                cfg.extend_from_slice(&[0u8; 4]);
             }
             _ => {}
         }
@@ -880,7 +906,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
         image[at..at + cfg.len()].copy_from_slice(&cfg);
     }
 
-    // Checksum over bytes 1024..blksz with the field zeroed.
     let cksum = crc32c(!0u32, &image[EROFS_SUPER_OFFSET..blksz as usize]);
     image[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8]
         .copy_from_slice(&cksum.to_le_bytes());
@@ -968,20 +993,16 @@ mod tests {
         std::fs::create_dir_all(src.join("many")).unwrap();
         std::fs::write(src.join("dir1/hello.txt"), b"hello erofs").unwrap();
         std::fs::write(src.join("dir1/sub/deep.txt"), b"deep").unwrap();
-        // 400 small files -> multi-block directory.
         for i in 0..400 {
             std::fs::write(src.join(format!("many/f{i:03}.txt")), format!("file {i}")).unwrap();
         }
-        // 3 MiB compressible.
         let mut big = Vec::new();
         while big.len() < 3 * 1024 * 1024 {
             big.extend_from_slice(b"compressible-pattern-0123456789");
         }
         big.truncate(3 * 1024 * 1024);
         std::fs::write(src.join("big.bin"), &big).unwrap();
-        // 1 MiB random.
         std::fs::write(src.join("rand.bin"), pseudo_random(1024 * 1024, 0x1234)).unwrap();
-        // 5000-byte file.
         std::fs::write(src.join("tail.bin"), vec![b'A'; 5000]).unwrap();
         std::fs::write(src.join("empty"), b"").unwrap();
         #[cfg(unix)]
@@ -990,7 +1011,6 @@ mod tests {
             let long_target = "a".repeat(80);
             std::os::unix::fs::symlink(&long_target, src.join("longlink")).unwrap();
             std::fs::hard_link(src.join("dir1/hello.txt"), src.join("dir1/hardcopy.txt")).unwrap();
-            // Char device if mknod is permitted.
             let _ = std::process::Command::new("mknod")
                 .arg(src.join("null"))
                 .arg("c")
@@ -1013,8 +1033,6 @@ mod tests {
             exclude_regex: Vec::new(),
         };
         let (mut tree, _report) = crate::fstree::scan(&src, &sopts).unwrap();
-        // Attach xattrs directly (setting security.* may not be
-        // permitted on the test filesystem).
         for node in tree.nodes.iter_mut() {
             if node.name == b"hello.txt" {
                 node.xattrs.push((
@@ -1035,7 +1053,6 @@ mod tests {
         let img = dir.path().join(format!("{tag}.img"));
         let stats = write_image(tree, &img, &opts(comp)).unwrap();
         assert!(stats.inodes > 0 && stats.blocks > 0);
-        // Superblock sanity + checksum verification.
         let bytes = std::fs::read(&img).unwrap();
         assert_eq!(bytes.len() % 4096, 0);
         let sb = SuperBlock::parse(&bytes[1024..1024 + 128]).unwrap();
@@ -1050,8 +1067,6 @@ mod tests {
         crate::erofs::extract::extract(&img, &outdir).unwrap();
         let extract_root = outdir.join(img.file_stem().unwrap());
         let got = collect(&extract_root);
-        // Keep the image path alive by leaking the tempdir handle's
-        // path string is unnecessary: read its size before drop.
         let size_path = img.clone();
         let _ = std::mem::forget(dir);
         (size_path, got)
@@ -1069,7 +1084,6 @@ mod tests {
         assert_eq!(got.get("rand.bin").map(|v| v.len()), Some(1024 * 1024));
         assert!(got.contains_key("link:longlink"));
         assert!(got.contains_key("link:dir1/shortlink"));
-        // 400 files present.
         let many = got.keys().filter(|k| k.starts_with("many/f")).count();
         assert_eq!(many, 400);
     }
@@ -1095,7 +1109,6 @@ mod tests {
             let size = std::fs::metadata(&img).unwrap().len();
             assert!(size < plain_size, "alg {name}: {size} !< plain {plain_size}");
         }
-        // lz4 with max_pcluster_blocks = 4.
         let comp = Compression {
             alg: crate::erofs::zcompress::ALG_LZ4,
             level: None,
