@@ -738,8 +738,9 @@ pub struct XattrEntry {
 impl XattrEntry {
     pub fn parse(b: &[u8]) -> Result<Self> {
         check_len(b, EROFS_XATTR_ENTRY_HEADER_SIZE, "xattr entry")?;
-        let name_index = b[0];
-        let name_len = b[1] as usize;
+        // erofs_xattr_entry: e_name_len u8 @0, e_name_index u8 @1, e_value_size le16 @2
+        let name_len = b[0] as usize;
+        let name_index = b[1];
         let value_len = rd_u16(b, 2) as usize;
         check_len(b, 4 + name_len + value_len, "xattr entry body")?;
         Ok(XattrEntry {
@@ -753,8 +754,8 @@ impl XattrEntry {
     pub fn to_bytes(&self) -> Vec<u8> {
         let total = 4 + self.name.len() + self.value.len();
         let mut b = vec![0u8; align4(total)];
-        b[0] = self.name_index;
-        b[1] = self.name.len() as u8;
+        b[0] = self.name.len() as u8;
+        b[1] = self.name_index;
         wr_u16(&mut b, 2, self.value.len() as u16);
         b[4..4 + self.name.len()].copy_from_slice(&self.name);
         b[4 + self.name.len()..total].copy_from_slice(&self.value);

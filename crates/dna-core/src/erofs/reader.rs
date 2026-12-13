@@ -856,7 +856,7 @@ impl ErofsReader {
 
     fn parse_xattr_entry_at(&self, off: u64) -> Result<XattrEntry> {
         let hdr = read_exact_vec(&self.file, off, 4)?;
-        let name_len = hdr[1] as usize;
+        let name_len = hdr[0] as usize;
         let value_len = crate::erofs::rd_u16_pub(&hdr, 2) as usize;
         let body = read_exact_vec(&self.file, off, 4 + name_len + value_len)?;
         XattrEntry::parse(&body)
@@ -896,7 +896,7 @@ impl ErofsReader {
         pos += shared_count * 4;
         // Inline entries, 4-byte aligned.
         while pos + 4 <= ibody.len() {
-            let name_len = ibody[pos + 1] as usize;
+            let name_len = ibody[pos] as usize;
             let value_len = crate::erofs::rd_u16_pub(&ibody, pos + 2) as usize;
             let total = 4 + name_len + value_len;
             if pos + total > ibody.len() {
