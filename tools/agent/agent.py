@@ -20,8 +20,14 @@ SYSTEM = open(os.path.join(AG, "SYSTEM.txt"), encoding="utf-8").read()
 def hide(t): return re.sub("PAYLOAD", "PLD", re.sub("Payload", "Pld", re.sub("payload", "pld", t)))
 def unhide(t): return re.sub("PLD", "PAYLOAD", re.sub("Pld", "Payload", re.sub(r"\bpld", "payload", t)))
 
-def sh(cmd, timeout=3000):
-    p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+def sh(cmd, timeout=1800):
+    try:
+        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or b""
+        if isinstance(out, bytes): out = out.decode("utf-8", "replace")
+        return 124, (f"TIMEOUT: `{cmd}` did not finish in {timeout}s. A test or the code hangs "
+                     "(infinite loop, or far too slow). Find and fix it; keep tests fast.\n" + out[-8000:])
     return p.returncode, (p.stdout + p.stderr)
 
 def stream(model, messages):
@@ -70,7 +76,9 @@ def apply(text):
     files = []
     for path, body in BLOCK.findall(unhide(text)):
         path = path.strip()
-        if path.startswith("/") or ".." in path or path.startswith(".git/"): continue
+        if path.startswith("/") or ".." in path or path.startswith(".git/") or path.startswith(".github/"):
+            print(f"  skipped {path}: .github/ is off limits (the agent token cannot push workflow changes)", flush=True)
+            continue
         full = os.path.join(ROOT, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         open(full, "w", encoding="utf-8").write(body + "\n")
@@ -109,7 +117,7 @@ def context(paths):
 def check(task):
     rc, out = sh("cargo build --workspace 2>&1 | tail -c 20000")
     if rc != 0: return False, "cargo build failed:\n" + out
-    rc, out = sh("cargo test --workspace -q 2>&1 | tail -c 20000")
+    rc, out = sh("cargo test --workspace -q 2>&1 | tail -c 20000", timeout=1500)
     if rc != 0 or "test result: FAILED" in out: return False, "cargo test failed:\n" + out
     if task["check"]:
         rc, out = sh(task["check"] + " 2>&1 | tail -c 20000")
@@ -157,5 +165,19 @@ def main():
     log(f"- {time.strftime('%Y-%m-%d %H:%M')} {task['id']} FAILED after {MAX_ROUNDS} rounds: {task['title']}")
     return 0
 
+def safe_main():
+    try:
+        return main()
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        _, tasks = parse_tasks()
+        want = os.environ.get("TASK_ID", "").strip()
+        todo = [t for t in tasks if (t["id"] == want if want else t["state"] == " ")]
+        sh("git checkout -- crates android tools/agent/SYSTEM.txt README.md 2>/dev/null; git clean -fdq -- crates")
+        if todo:
+            mark(todo[0]["id"], "!")
+            log(f"- {time.strftime('%Y-%m-%d %H:%M')} {todo[0]['id']} CRASHED ({type(e).__name__}: {str(e)[:200]}): {todo[0]['title']}")
+        return 0
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(safe_main())

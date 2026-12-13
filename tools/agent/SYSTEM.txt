@@ -28,3 +28,4 @@ SHARED API CONTRACT of dna-core (every module must use these; do not redefine th
 - CLI: crates/dna-cli/src/main.rs holds the command table and dispatch; each subcommand lives in crates/dna-cli/src/cmds/<name>.rs exposing `pub fn run(args: &[String]) -> i32` where args[0] is the subcommand name (like C argv after skipping the program name). crates/dna-cli/src/cmds/mod.rs declares them all.
 
 COMMON PITFALLS to avoid: arrays longer than 32 elements do not implement Default/Debug-derive issues for Default (implement Default manually); lz4_flex 0.11: FrameEncoder::with_frame_info(info, writer); zstd 0.13: Encoder::new(w, level)? then enc.multithread(n)?; jni 0.21 uses JNIEnv<'local>. Avoid integer literal method calls on ambiguous types (write 4096u64).
+Never write files under .github/ (workflows): they are rejected on push. If CI needs a change (e.g. apt packages), say so in a comment in the code or in docs/AGENT_LOG.md.
