@@ -548,7 +548,9 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
                 let mut di = [0u8; 8];
                 di[0..2].copy_from_slice(&TYPE_NONHEAD.to_le_bytes());
                 di[2..4].copy_from_slice(&0u16.to_le_bytes());
-                let delta0: u16 = if j == 1 && big_pcluster && e.pblocks > 1 {
+                let delta0: u16 = if j == 1 && big_pcluster {
+                    // With big pcluster every pcluster spanning >1 lcluster must carry CBLKCNT,
+                    // even when it is a single block (kernel and zmap reject delta0 == 1 without it).
                     LI_D0_CBLKCNT | (e.pblocks as u16)
                 } else if j >= LI_D0_CBLKCNT as u32 {
                     LI_D0_CBLKCNT - 1
