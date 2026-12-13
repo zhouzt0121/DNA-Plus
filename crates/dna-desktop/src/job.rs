@@ -20,6 +20,8 @@ pub enum JobKind {
     Sdat2Img,
     /// Detect a file type via `dna_core::gettype` (output unused).
     GetType,
+    /// Directory/file size via `dna_core::getsize` (output unused).
+    GetSize,
 }
 
 /// A single unit of work.
@@ -44,12 +46,14 @@ impl JobRequest {
 #[derive(Debug)]
 pub enum JobEvent {
     Log(String),
+    /// Coarse progress, 0..=100.
+    Progress(u8),
     /// `Ok(message)` on success, `Err(message)` on failure.
     Done(std::result::Result<String, String>),
 }
 
-fn needs_output(kind: JobKind) -> bool {
-    !matches!(kind, JobKind::GetType)
+pub fn needs_output(kind: JobKind) -> bool {
+    !matches!(kind, JobKind::GetType | JobKind::GetSize)
 }
 
 /// Validate a request before any thread is spawned.
@@ -79,6 +83,33 @@ pub fn validate(req: &JobRequest) -> Result<()> {
     Ok(())
 }
 
+/// Default output path inside the configured output directory
+/// (Settings page). Returns an empty path when no output directory
+/// is configured or the job kind does not produce a file.
+pub fn default_output(input: &Path, kind: JobKind, out_dir: &Path) -> PathBuf {
+    if out_dir.as_os_str().is_empty() || !needs_output(kind) {
+        return PathBuf::new();
+    }
+    if input
+        .file_name()
+        .map(|n| n == "transfer.list")
+        .unwrap_or(false)
+    {
+        return out_dir.join("system.img");
+    }
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string());
+    match kind {
+        JobKind::Img2Simg => out_dir.join(format!("{stem}.sparse.img")),
+        JobKind::Extract | JobKind::Simg2Img | JobKind::Sdat2Img => {
+            out_dir.join(format!("{stem}.img"))
+        }
+        JobKind::GetType | JobKind::GetSize => PathBuf::new(),
+    }
+}
+
 /// Resolve the effective output file for `Extract` jobs: when the user
 /// picked an existing directory, place `<stem>.img` inside it.
 fn resolve_extract_output(output: &Path, input: &Path) -> PathBuf {
@@ -93,6 +124,21 @@ fn resolve_extract_output(output: &Path, input: &Path) -> PathBuf {
     }
 }
 
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[idx])
+    }
+}
+
 /// Run a job synchronously, reporting log lines and coarse progress
 /// (0..=100). Intended to be called on a background thread by the UI.
 pub fn run_job(
@@ -104,10 +150,17 @@ pub fn run_job(
     progress(0);
 
     let input = &req.input;
+    progress(10);
     let result = match req.kind {
         JobKind::GetType => {
             let ty = dna_core::gettype::gettype(input)?;
             log(format!("类型: {ty} ({})", input.display()));
+            Ok(())
+        }
+        JobKind::GetSize => {
+            let size = dna_core::getsize::dir_size(input);
+            log(format!("大小: {size} 字节 ({})", input.display()));
+            log(format!("大小(可读): {}", human_size(size)));
             Ok(())
         }
         JobKind::Simg2Img => {
@@ -217,8 +270,10 @@ mod tests {
         std::fs::write(&input, b"x").unwrap();
         let req = JobRequest::new(JobKind::Simg2Img, &input, "");
         assert!(validate(&req).is_err());
-        // GetType does not need an output path.
+        // GetType / GetSize do not need an output path.
         let req = JobRequest::new(JobKind::GetType, &input, "");
+        assert!(validate(&req).is_ok());
+        let req = JobRequest::new(JobKind::GetSize, &input, "");
         assert!(validate(&req).is_ok());
     }
 
@@ -238,6 +293,60 @@ mod tests {
         assert!(!logs.is_empty());
         assert!(logs.iter().any(|l| l.contains("类型")));
         assert_eq!(prog.last(), Some(&100));
+    }
+
+    #[test]
+    fn getsize_job_logs_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sub");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(input.join("b.bin"), vec![2u8; 23]).unwrap();
+        let req = JobRequest::new(JobKind::GetSize, &input, "");
+        let (mut logs, mut prog) = collect();
+        run_job(
+            &req,
+            &mut |s: String| logs.push(s),
+            &mut |p: u8| prog.push(p),
+        )
+        .unwrap();
+        assert!(logs.iter().any(|l| l.contains("大小")), "logs: {logs:?}");
+        assert_eq!(prog.last(), Some(&100));
+    }
+
+    #[test]
+    fn default_output_uses_settings_dir() {
+        let out = Path::new("/tmp/dna-out");
+        assert_eq!(
+            default_output(Path::new("/x/boot.img"), JobKind::Simg2Img, out),
+            PathBuf::from("/tmp/dna-out/boot.img")
+        );
+        assert_eq!(
+            default_output(Path::new("/x/boot.img"), JobKind::Img2Simg, out),
+            PathBuf::from("/tmp/dna-out/boot.sparse.img")
+        );
+        assert_eq!(
+            default_output(
+                Path::new("/x/transfer.list"),
+                JobKind::Sdat2Img,
+                out
+            ),
+            PathBuf::from("/tmp/dna-out/system.img")
+        );
+        assert!(default_output(
+            Path::new("/x/boot.img"),
+            JobKind::GetType,
+            out
+        )
+        .as_os_str()
+        .is_empty());
+        assert!(default_output(
+            Path::new("/x/boot.img"),
+            JobKind::Simg2Img,
+            Path::new("")
+        )
+        .as_os_str()
+        .is_empty());
     }
 
     #[test]

@@ -1,423 +1,702 @@
-import { Button, LineEdit, TextEdit } from "std-widgets.slint";
-
-// COUI/ColorOS-like desktop shell: rounded cards, accent blue,
-// light/dark surfaces driven by the `dark-mode` property.
+import { ScrollView, ProgressIndicator, LineEdit } from "std-widgets.slint";
 
 component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active;
-    in property <color> fg;
-    in property <color> active-bg;
-    callback activate;
-
+    in property <bool> dark;
+    callback clicked();
     border-radius: 10px;
-    background: active ? active-bg : transparent;
-
-    Text {
-        x: 14px;
-        width: parent.width - 14px;
-        height: parent.height;
-        text: label;
-        color: fg;
-        font-size: 14px;
-        font-weight: active ? 600 : 400;
-        vertical-alignment: center;
-    }
-
+    background: root.active ? #2f6fed : transparent;
     TouchArea {
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.label;
+        color: root.active ? #ffffff : (root.dark ? #e8eaf0 : #344054);
+        font-size: 15px;
+        x: 14px;
+        y: parent.height / 2 - self.height / 2;
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    border-radius: 10px;
+    background: root.enabled ? #2f6fed : #9db8e8;
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.label;
+        color: #ffffff;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
         width: parent.width;
         height: parent.height;
-        clicked => {
-            root.activate();
-        }
+    }
+}
+
+component OptionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> dark;
+    callback clicked();
+    border-radius: 8px;
+    background: root.active ? #2f6fed : (root.dark ? #3a3e4d : #eef1f6);
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.label;
+        color: root.active ? #ffffff : (root.dark ? #e8eaf0 : #344054);
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
     }
 }
 
 component Card inherits Rectangle {
-    in property <color> surface;
+    in property <bool> dark;
     border-radius: 16px;
-    background: surface;
-}
-
-component PathRow inherits HorizontalLayout {
-    in property <string> label;
-    in-out property <string> value;
-    in property <color> fg;
-    in property <bool> enabled;
-    callback browse;
-
-    spacing: 8px;
-    alignment: center;
-
-    Text {
-        text: label;
-        color: fg;
-        font-size: 13px;
-        width: 64px;
-        vertical-alignment: center;
-    }
-
-    LineEdit {
-        horizontal-stretch: 1;
-        text <=> value;
-        enabled: enabled;
-        placeholder-text: "点击右侧按钮选择，或直接输入路径";
-    }
-
-    Button {
-        text: "浏览…";
-        enabled: enabled;
-        clicked => {
-            root.browse();
-        }
-    }
+    background: root.dark ? #2a2d38 : #ffffff;
 }
 
 export component AppWindow inherits Window {
-    title: "DNA+ Desktop";
+    title: "DNA+";
     preferred-width: 1100px;
     preferred-height: 720px;
-    min-width: 880px;
-    min-height: 600px;
-    background: dark-mode ? #111318 : #f2f4f7;
+    min-width: 800px;
+    min-height: 560px;
+    background: root.dark ? #1e1e24 : #f2f4f8;
 
     in-out property <string> input-path;
     in-out property <string> output-path;
+    in-out property <string> pack-input-path;
+    in-out property <string> pack-output-path;
+    in-out property <int> pack-mode: 0;
+    in-out property <string> tool-input-path;
+    in-out property <string> tool-output-path;
+    in-out property <int> tool-mode: 0;
+    in-out property <string> settings-output-dir;
+    in-out property <string> settings-file-path;
+    in-out property <int> theme-mode: 0;
+    in-out property <int> language: 0;
     in-out property <string> log-text;
-    in-out property <string> status-text: "就绪";
-    in-out property <int> progress: 0;
-    in-out property <float> progress-value: 0.0;
-    in-out property <bool> busy: false;
-    in-out property <bool> dark-mode: false;
-    in-out property <int> current-page: 0;
+    in-out property <string> status-text;
+    in-out property <float> progress;
+    in-out property <bool> running;
+    in-out property <bool> dark;
+    in-out property <int> page: 0;
 
-    callback pick-input;
-    callback pick-output;
-    callback start-extract;
-    callback toggle-dark;
-
-    property <color> accent: #0a6cff;
-    property <color> fg: dark-mode ? #e8eaed : #191c1f;
-    property <color> muted: dark-mode ? #9aa0a6 : #6b7280;
-    property <color> surface: dark-mode ? #1c1f26 : #ffffff;
-    property <color> sidebar-bg: dark-mode ? #171a20 : #e9edf3;
-    property <color> track-bg: dark-mode ? #2c3038 : #dfe4ec;
+    callback pick-input();
+    callback pick-output();
+    callback start-job();
+    callback pick-pack-input();
+    callback pick-pack-output();
+    callback start-pack-job();
+    callback pick-tool-input();
+    callback pick-tool-output();
+    callback start-tool-job();
+    callback pick-settings-output-dir();
+    callback theme-changed(int);
+    callback language-changed(int);
+    callback save-settings();
+    callback page-changed(int);
 
     HorizontalLayout {
         spacing: 0px;
 
-        // ---- Left navigation -------------------------------------------
+        // ---- Left navigation ----
         Rectangle {
-            width: 208px;
-            background: sidebar-bg;
+            preferred-width: 200px;
+            background: root.dark ? #262833 : #e9edf4;
 
             VerticalLayout {
-                padding: 18px;
-                spacing: 10px;
-                alignment: start;
+                padding: 16px;
+                spacing: 8px;
 
                 Text {
                     text: "DNA+";
-                    color: fg;
                     font-size: 24px;
                     font-weight: 700;
+                    color: root.dark ? #ffffff : #101828;
+                }
+                Text {
+                    text: root.language == 1 ? "Android image toolkit" : "Android 镜像工具箱";
+                    font-size: 12px;
+                    color: root.dark ? #9aa3b2 : #667085;
                 }
 
-                Text {
-                    text: "Android 镜像工具箱";
-                    color: muted;
-                    font-size: 12px;
+                NavItem {
+                    label: root.language == 1 ? "Extract" : "解包";
+                    active: root.page == 0;
+                    dark: root.dark;
+                    preferred-height: 40px;
+                    clicked => { root.page-changed(0); }
+                }
+                NavItem {
+                    label: root.language == 1 ? "Pack" : "打包";
+                    active: root.page == 1;
+                    dark: root.dark;
+                    preferred-height: 40px;
+                    clicked => { root.page-changed(1); }
+                }
+                NavItem {
+                    label: root.language == 1 ? "Tools" : "工具";
+                    active: root.page == 2;
+                    dark: root.dark;
+                    preferred-height: 40px;
+                    clicked => { root.page-changed(2); }
+                }
+                NavItem {
+                    label: root.language == 1 ? "Settings" : "设置";
+                    active: root.page == 3;
+                    dark: root.dark;
+                    preferred-height: 40px;
+                    clicked => { root.page-changed(3); }
                 }
 
                 Rectangle {
-                    height: 10px;
+                    vertical-stretch: 1;
+                    background: transparent;
                 }
 
-                NavItem {
-                    height: 40px;
-                    label: "解包";
-                    active: current-page == 0;
-                    fg: fg;
-                    active-bg: surface;
-                    activate => {
-                        current-page = 0;
-                    }
-                }
-
-                NavItem {
-                    height: 40px;
-                    label: "打包";
-                    active: current-page == 1;
-                    fg: fg;
-                    active-bg: surface;
-                    activate => {
-                        current-page = 1;
-                    }
-                }
-
-                NavItem {
-                    height: 40px;
-                    label: "工具";
-                    active: current-page == 2;
-                    fg: fg;
-                    active-bg: surface;
-                    activate => {
-                        current-page = 2;
-                    }
-                }
-
-                NavItem {
-                    height: 40px;
-                    label: "设置";
-                    active: current-page == 3;
-                    fg: fg;
-                    active-bg: surface;
-                    activate => {
-                        current-page = 3;
-                    }
+                Text {
+                    text: root.status-text;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
             }
         }
 
-        // ---- Main area --------------------------------------------------
+        // ---- Content ----
         VerticalLayout {
             padding: 20px;
-            spacing: 16px;
+            spacing: 14px;
 
-            HorizontalLayout {
-                alignment: space-between;
+            if root.page == 0 : VerticalLayout {
+                spacing: 14px;
 
                 Text {
-                    text: current-page == 0 ? "解包" : current-page == 1 ? "打包" : current-page == 2 ? "工具" : "设置";
-                    color: fg;
-                    font-size: 22px;
+                    text: root.language == 1 ? "Extract" : "解包";
+                    font-size: 24px;
                     font-weight: 700;
-                    vertical-alignment: center;
+                    color: root.dark ? #ffffff : #101828;
                 }
-
-                Button {
-                    text: dark-mode ? "浅色模式" : "深色模式";
-                    clicked => {
-                        root.toggle-dark();
-                    }
+                Text {
+                    text: root.language == 1 ? "Extract img / sparse images (via dna-core)" : "解包 img / super / payload / boot（Phase 1：sparse 镜像与类型识别已接通 dna-core）";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
                 }
-            }
-
-            // Page 0: 解包 (working in Phase 1)
-            if current-page == 0 : VerticalLayout {
-                spacing: 16px;
-                vertical-stretch: 1;
 
                 Card {
-                    surface: surface;
-                    height: 196px;
-
+                    dark: root.dark;
+                    preferred-height: 150px;
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-
-                        Text {
-                            text: "选择镜像文件，输出到目录。sparse 镜像将在后台线程中转换为 raw，其余类型将在后续阶段接入完整解包流程。";
-                            color: muted;
-                            font-size: 13px;
-                            wrap: word-wrap;
-                        }
-
-                        PathRow {
-                            label: "输入文件";
-                            value <=> input-path;
-                            fg: fg;
-                            enabled: !busy;
-                            browse => {
-                                root.pick-input();
-                            }
-                        }
-
-                        PathRow {
-                            label: "输出目录";
-                            value <=> output-path;
-                            fg: fg;
-                            enabled: !busy;
-                            browse => {
-                                root.pick-output();
-                            }
-                        }
+                        padding: 16px;
+                        spacing: 10px;
 
                         HorizontalLayout {
-                            alignment: end;
-
-                            Button {
-                                text: busy ? "处理中…" : "开始解包";
-                                enabled: !busy;
-                                clicked => {
-                                    root.start-extract();
-                                }
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.input-path;
+                                placeholder-text: root.language == 1 ? "Input image path" : "输入镜像文件路径";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose file" : "选择文件";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-input(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.output-path;
+                                placeholder-text: root.language == 1 ? "Output path (file or directory)" : "输出路径（文件或目录）";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose output" : "选择输出";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-output(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            ActionButton {
+                                label: root.running ? (root.language == 1 ? "Running…" : "运行中…") : (root.language == 1 ? "Start extracting" : "开始解包");
+                                enabled: !root.running;
+                                preferred-width: 140px;
+                                preferred-height: 36px;
+                                clicked => { root.start-job(); }
+                            }
+                            ProgressIndicator {
+                                progress: root.progress / 100.0;
+                                indeterminate: root.running && root.progress <= 0.0;
+                                vertical-stretch: 0;
+                                horizontal-stretch: 1;
                             }
                         }
                     }
                 }
 
                 Card {
-                    surface: surface;
+                    dark: root.dark;
                     vertical-stretch: 1;
-                    min-height: 200px;
-
                     VerticalLayout {
-                        padding: 18px;
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: root.language == 1 ? "Log" : "日志";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            Text {
+                                text: root.log-text;
+                                color: root.dark ? #d6dae3 : #1d2939;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                width: parent.width;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 1 : VerticalLayout {
+                spacing: 14px;
+
+                Text {
+                    text: root.language == 1 ? "Pack" : "打包";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: root.dark ? #ffffff : #101828;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    OptionButton {
+                        label: "img2simg";
+                        active: root.pack-mode == 0;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.pack-mode = 0; }
+                    }
+                    OptionButton {
+                        label: "sdat2img";
+                        active: root.pack-mode == 1;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.pack-mode = 1; }
+                    }
+                }
+
+                if root.pack-mode == 0 : Text {
+                    text: root.language == 1 ? "Raw image -> Android sparse image (img2simg)" : "raw 镜像 → Android sparse 镜像 (img2simg)";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+                if root.pack-mode == 1 : Text {
+                    text: root.language == 1 ? "transfer.list + new.dat(.br) -> raw image (please pick transfer.list)" : "transfer.list + new.dat(.br) → raw 镜像（请选择 transfer.list）";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+
+                Card {
+                    dark: root.dark;
+                    preferred-height: 150px;
+                    VerticalLayout {
+                        padding: 16px;
                         spacing: 10px;
 
                         HorizontalLayout {
-                            alignment: space-between;
-
-                            Text {
-                                text: "进度";
-                                color: fg;
-                                font-size: 13px;
-                                font-weight: 600;
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.pack-input-path;
+                                placeholder-text: root.language == 1 ? "Input file path" : "输入文件路径";
+                                horizontal-stretch: 1;
                             }
-
-                            HorizontalLayout {
-                                spacing: 6px;
-
-                                Text {
-                                    text: status-text;
-                                    color: muted;
-                                    font-size: 12px;
-                                }
-
-                                Text {
-                                    text: progress + "%";
-                                    color: muted;
-                                    font-size: 12px;
-                                }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose file" : "选择文件";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-pack-input(); }
                             }
                         }
-
-                        Rectangle {
-                            height: 8px;
-                            border-radius: 4px;
-                            background: track-bg;
-
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                height: parent.height;
-                                width: progress-value * parent.width;
-                                border-radius: 4px;
-                                background: accent;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.pack-output-path;
+                                placeholder-text: root.language == 1 ? "Output path (empty = settings output directory)" : "输出路径（留空则使用设置中的输出目录）";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose output" : "选择输出";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-pack-output(); }
                             }
                         }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            ActionButton {
+                                label: root.running ? (root.language == 1 ? "Running…" : "运行中…") : (root.language == 1 ? "Start packing" : "开始打包");
+                                enabled: !root.running;
+                                preferred-width: 140px;
+                                preferred-height: 36px;
+                                clicked => { root.start-pack-job(); }
+                            }
+                            ProgressIndicator {
+                                progress: root.progress / 100.0;
+                                indeterminate: root.running && root.progress <= 0.0;
+                                vertical-stretch: 0;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
 
+                Card {
+                    dark: root.dark;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
                         Text {
-                            text: "日志";
-                            color: fg;
-                            font-size: 13px;
-                            font-weight: 600;
+                            text: root.language == 1 ? "Log" : "日志";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
                         }
-
-                        TextEdit {
+                        ScrollView {
                             vertical-stretch: 1;
-                            text: log-text;
-                            read-only: true;
-                            font-family: "monospace";
-                            font-size: 12px;
+                            Text {
+                                text: root.log-text;
+                                color: root.dark ? #d6dae3 : #1d2939;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                width: parent.width;
+                            }
                         }
                     }
                 }
             }
 
-            // Page 1: 打包 (planned)
-            if current-page == 1 : Card {
-                surface: surface;
-                height: 260px;
+            if root.page == 2 : VerticalLayout {
+                spacing: 14px;
 
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-                    alignment: start;
+                Text {
+                    text: root.language == 1 ? "Tools" : "工具";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: root.dark ? #ffffff : #101828;
+                }
 
-                    Text {
-                        text: "打包（规划中）";
-                        color: fg;
-                        font-size: 16px;
-                        font-weight: 600;
+                HorizontalLayout {
+                    spacing: 8px;
+                    OptionButton {
+                        label: "gettype";
+                        active: root.tool-mode == 0;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.tool-mode = 0; }
                     }
-
-                    Text {
-                        text: "mkerofs · mke2fs · lpmake · repack_boot · payload pack · dat-br 将在后续阶段接入 dna-core。";
-                        color: muted;
-                        font-size: 13px;
-                        wrap: word-wrap;
+                    OptionButton {
+                        label: "getsize";
+                        active: root.tool-mode == 1;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.tool-mode = 1; }
+                    }
+                    OptionButton {
+                        label: "simg2img";
+                        active: root.tool-mode == 2;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.tool-mode = 2; }
+                    }
+                    OptionButton {
+                        label: "img2simg";
+                        active: root.tool-mode == 3;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.tool-mode = 3; }
+                    }
+                    OptionButton {
+                        label: "sdat2img";
+                        active: root.tool-mode == 4;
+                        dark: root.dark;
+                        preferred-height: 36px;
+                        horizontal-stretch: 1;
+                        clicked => { root.tool-mode = 4; }
                     }
                 }
-            }
 
-            // Page 2: 工具 (planned)
-            if current-page == 2 : Card {
-                surface: surface;
-                height: 220px;
-
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 10px;
-                    alignment: start;
-
-                    Text {
-                        text: "工具（规划中）";
-                        color: fg;
-                        font-size: 16px;
-                        font-weight: 600;
-                    }
-
-                    Text {
-                        text: "gettype · sparse 互转 · fspatch · resize2fs 将在后续阶段接入。";
-                        color: muted;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
+                if root.tool-mode == 0 : Text {
+                    text: root.language == 1 ? "Detect file type (gettype)" : "识别文件类型 (gettype)";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
                 }
-            }
+                if root.tool-mode == 1 : Text {
+                    text: root.language == 1 ? "Directory / file size in bytes (getsize, pick a directory)" : "统计目录/文件大小（字节，getsize；请选择目录）";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+                if root.tool-mode == 2 : Text {
+                    text: root.language == 1 ? "Android sparse -> raw (simg2img)" : "Android sparse → raw (simg2img)";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+                if root.tool-mode == 3 : Text {
+                    text: root.language == 1 ? "Raw -> Android sparse (img2simg)" : "raw → Android sparse (img2simg)";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+                if root.tool-mode == 4 : Text {
+                    text: root.language == 1 ? "transfer.list + new.dat(.br) -> raw image (sdat2img)" : "transfer.list + new.dat(.br) → raw 镜像 (sdat2img)";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
 
-            // Page 3: 设置
-            if current-page == 3 : Card {
-                surface: surface;
-                height: 220px;
-
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 12px;
-                    alignment: start;
-
-                    Text {
-                        text: "外观";
-                        color: fg;
-                        font-size: 16px;
-                        font-weight: 600;
-                    }
-
-                    HorizontalLayout {
+                Card {
+                    dark: root.dark;
+                    preferred-height: 150px;
+                    VerticalLayout {
+                        padding: 16px;
                         spacing: 10px;
 
-                        Text {
-                            text: "深色模式";
-                            color: fg;
-                            font-size: 13px;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.tool-input-path;
+                                placeholder-text: root.language == 1 ? "Input file / directory path" : "输入文件/目录路径";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose" : "选择";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-tool-input(); }
+                            }
                         }
-
-                        Button {
-                            text: dark-mode ? "开" : "关";
-                            clicked => {
-                                root.toggle-dark();
+                        if root.tool-mode >= 2 : HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.tool-output-path;
+                                placeholder-text: root.language == 1 ? "Output path (empty = settings output directory)" : "输出路径（留空则使用设置中的输出目录）";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose output" : "选择输出";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-tool-output(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            ActionButton {
+                                label: root.running ? (root.language == 1 ? "Running…" : "运行中…") : (root.language == 1 ? "Run" : "开始执行");
+                                enabled: !root.running;
+                                preferred-width: 140px;
+                                preferred-height: 36px;
+                                clicked => { root.start-tool-job(); }
+                            }
+                            ProgressIndicator {
+                                progress: root.progress / 100.0;
+                                indeterminate: root.running && root.progress <= 0.0;
+                                vertical-stretch: 0;
+                                horizontal-stretch: 1;
                             }
                         }
                     }
+                }
 
-                    Text {
-                        text: "DNA+ Desktop（dna-plus）· Slint UI + dna-core · Phase 1 骨架";
-                        color: muted;
-                        font-size: 13px;
+                Card {
+                    dark: root.dark;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: root.language == 1 ? "Log" : "日志";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            Text {
+                                text: root.log-text;
+                                color: root.dark ? #d6dae3 : #1d2939;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                width: parent.width;
+                            }
+                        }
                     }
+                }
+            }
+
+            if root.page == 3 : VerticalLayout {
+                spacing: 14px;
+
+                Text {
+                    text: root.language == 1 ? "Settings" : "设置";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: root.dark ? #ffffff : #101828;
+                }
+
+                Card {
+                    dark: root.dark;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: root.language == 1 ? "Output directory" : "输出目录";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.settings-output-dir;
+                                placeholder-text: root.language == 1 ? "Default output directory" : "默认输出目录";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: root.language == 1 ? "Choose folder" : "选择目录";
+                                preferred-width: 110px;
+                                preferred-height: 32px;
+                                clicked => { root.pick-settings-output-dir(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            ActionButton {
+                                label: root.language == 1 ? "Save settings" : "保存设置";
+                                preferred-width: 140px;
+                                preferred-height: 36px;
+                                clicked => { root.save-settings(); }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    dark: root.dark;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: root.language == 1 ? "Theme" : "主题";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            OptionButton {
+                                label: root.language == 1 ? "Follow system" : "跟随系统";
+                                active: root.theme-mode == 0;
+                                dark: root.dark;
+                                preferred-height: 36px;
+                                horizontal-stretch: 1;
+                                clicked => { root.theme-mode = 0; root.theme-changed(0); }
+                            }
+                            OptionButton {
+                                label: root.language == 1 ? "Light" : "浅色";
+                                active: root.theme-mode == 1;
+                                dark: root.dark;
+                                preferred-height: 36px;
+                                horizontal-stretch: 1;
+                                clicked => { root.theme-mode = 1; root.theme-changed(1); }
+                            }
+                            OptionButton {
+                                label: root.language == 1 ? "Dark" : "深色";
+                                active: root.theme-mode == 2;
+                                dark: root.dark;
+                                preferred-height: 36px;
+                                horizontal-stretch: 1;
+                                clicked => { root.theme-mode = 2; root.theme-changed(2); }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    dark: root.dark;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: root.language == 1 ? "Language" : "语言";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: root.dark ? #ffffff : #101828;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            OptionButton {
+                                label: "中文";
+                                active: root.language == 0;
+                                dark: root.dark;
+                                preferred-height: 36px;
+                                horizontal-stretch: 1;
+                                clicked => { root.language = 0; root.language-changed(0); }
+                            }
+                            OptionButton {
+                                label: "English";
+                                active: root.language == 1;
+                                dark: root.dark;
+                                preferred-height: 36px;
+                                horizontal-stretch: 1;
+                                clicked => { root.language = 1; root.language-changed(1); }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.language == 1 ? "Settings are saved automatically to:" : "设置将自动保存到：";
+                    font-size: 13px;
+                    color: root.dark ? #9aa3b2 : #667085;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.settings-file-path;
+                    font-size: 13px;
+                    color: root.dark ? #d6dae3 : #1d2939;
+                    wrap: word-wrap;
                 }
             }
         }

@@ -13,6 +13,14 @@ path = "src/main.rs"
 dna-core = { path = "../dna-core" }
 slint = { version = "1", default-features = true }
 rfd = { version = "0.15", default-features = true }
+dirs = "5"
+
+# CI TODO (do not edit .github/workflows/build.yml from agent tasks):
+# In the linux and windows jobs of .github/workflows/build.yml, add a
+# dna-desktop build step (`cargo build -p dna-desktop --release`) and
+# upload the resulting `dna-plus` binary as an artifact alongside `dna`.
+# The linux job additionally needs the Slint/winit system packages
+# (e.g. libxkbcommon-dev, libgl1-mesa-dev, libfontconfig1-dev) via apt.
 
 [build-dependencies]
 slint-build = "1"
