@@ -2,6 +2,7 @@
 //! datalayouts, directories, xattrs and symlinks. Never loads the whole
 //! image; all reads are positional via `FileExt::read_at`.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -184,6 +185,14 @@ impl ErofsReader {
     }
     fn inode_offset(&self, nid: u64) -> u64 {
         self.meta_offset() + (nid << 5)
+    }
+    fn inode_offset_checked(&self, nid: u64) -> Result<u64> {
+        let rel = nid
+            .checked_mul(32)
+            .ok_or_else(|| DnaError::format(format!("erofs: nid {nid} overflow")))?;
+        self.meta_offset()
+            .checked_add(rel)
+            .ok_or_else(|| DnaError::format(format!("erofs: nid {nid} offset overflow")))
     }
 
     pub fn read_inode(&self, nid: u64) -> Result<Inode> {
@@ -856,9 +865,21 @@ impl ErofsReader {
 
     fn parse_xattr_entry_at(&self, off: u64) -> Result<XattrEntry> {
         let hdr = read_exact_vec(&self.file, off, 4)?;
+        if hdr.len() < 4 {
+            return Err(DnaError::format(format!(
+                "erofs: short xattr entry header at offset {off}"
+            )));
+        }
         let name_len = hdr[0] as usize;
         let value_len = crate::erofs::rd_u16_pub(&hdr, 2) as usize;
         let body = read_exact_vec(&self.file, off, 4 + name_len + value_len)?;
+        if body.len() < 4 + name_len + value_len {
+            return Err(DnaError::format(format!(
+                "erofs: truncated xattr entry at offset {off}: need {} bytes, have {}",
+                4 + name_len + value_len,
+                body.len()
+            )));
+        }
         XattrEntry::parse(&body)
     }
 
@@ -913,6 +934,107 @@ impl ErofsReader {
         Ok(out)
     }
 
+    /// Strict xattr parser used by the validator: every structural
+    /// inconsistency (truncated ibody, bad header, shared id out of
+    /// range, entry overflowing the ibody, non-ASCII attribute name)
+    /// is an error instead of being silently skipped.
+    pub fn xattrs_strict(&self, inode: &Inode) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if inode.xattr_icount == 0 {
+            return Ok(out);
+        }
+        let ibody_size = inode.xattr_ibody_size();
+        if ibody_size < 12 {
+            return Err(DnaError::format(format!(
+                "erofs: invalid xattr_icount {} nid {}",
+                inode.xattr_icount, inode.nid
+            )));
+        }
+        let ibody_off = inode.offset + inode.inode_size as u64;
+        let ibody = read_exact_vec(&self.file, ibody_off, ibody_size)?;
+        if ibody.len() != ibody_size {
+            return Err(DnaError::format(format!(
+                "erofs: truncated xattr ibody nid {} at offset {ibody_off}: wanted {ibody_size} bytes, got {}",
+                inode.nid,
+                ibody.len()
+            )));
+        }
+        let header = XattrIbodyHeader::parse(&ibody).map_err(|e| {
+            DnaError::format(format!(
+                "erofs: bad xattr ibody header nid {}: {e}",
+                inode.nid
+            ))
+        })?;
+        let prefixes = self.long_prefixes();
+        let shared_count = header.shared_count as usize;
+        let mut pos = 12usize;
+        let xattr_block_off = (self.sb.xattr_blkaddr as u64) << self.blkszbits();
+        for i in 0..shared_count {
+            let id_off = pos + i * 4;
+            if id_off + 4 > ibody.len() {
+                return Err(DnaError::format(format!(
+                    "erofs: xattr shared id {i}/{shared_count} out of ibody (nid {}, ibody {ibody_size} bytes)",
+                    inode.nid
+                )));
+            }
+            let rel = crate::erofs::rd_u32_pub(&ibody, id_off) as u64 * 4;
+            let entry = self
+                .parse_xattr_entry_at(xattr_block_off + rel)
+                .map_err(|e| {
+                    DnaError::format(format!(
+                        "erofs: shared xattr {i} (id {rel}) nid {}: {e}",
+                        inode.nid
+                    ))
+                })?;
+            let name = self.resolve_xattr_name(&entry, &prefixes);
+            if !valid_xattr_name(&name) {
+                return Err(DnaError::format(format!(
+                    "erofs: bad shared xattr name {name:?} (index {}) nid {}",
+                    entry.name_index, inode.nid
+                )));
+            }
+            out.push((name, entry.value.clone()));
+        }
+        pos += shared_count * 4;
+        while pos + 4 <= ibody.len() {
+            let name_len = ibody[pos] as usize;
+            let value_len = crate::erofs::rd_u16_pub(&ibody, pos + 2) as usize;
+            let index = ibody[pos + 1];
+            if name_len == 0 && value_len == 0 && index == 0 {
+                break;
+            }
+            let total = 4 + name_len + value_len;
+            if pos + total > ibody.len() {
+                return Err(DnaError::format(format!(
+                    "erofs: xattr entry at ibody offset {pos} overflows ibody (nid {}, name_len {name_len} value_len {value_len}, ibody {ibody_size} bytes)",
+                    inode.nid
+                )));
+            }
+            let entry = XattrEntry::parse(&ibody[pos..pos + total]).map_err(|e| {
+                DnaError::format(format!(
+                    "erofs: xattr entry at ibody offset {pos} nid {}: {e}",
+                    inode.nid
+                ))
+            })?;
+            let name = self.resolve_xattr_name(&entry, &prefixes);
+            if !valid_xattr_name(&name) {
+                return Err(DnaError::format(format!(
+                    "erofs: bad xattr name {name:?} (index {}) nid {}",
+                    entry.name_index, inode.nid
+                )));
+            }
+            out.push((name, entry.value.clone()));
+            pos += align4(total);
+        }
+        if pos < ibody.len() && ibody[pos..].iter().any(|&b| b != 0) {
+            return Err(DnaError::format(format!(
+                "erofs: non-zero trailing bytes in xattr ibody nid {} (offset {pos}..{ibody_size})",
+                inode.nid
+            )));
+        }
+        Ok(out)
+    }
+
     pub fn security(&self, inode: &Inode) -> (Option<String>, u64) {
         let mut label = None;
         let mut caps = 0u64;
@@ -929,6 +1051,464 @@ impl ErofsReader {
             }
         }
         (label, caps)
+    }
+
+    // ------------------------------------------------------------------
+    // Image verification (`dna erofs-check`)
+    // ------------------------------------------------------------------
+
+    fn verify(&self, rep: &mut VerifyReport) -> Result<()> {
+        let blksz = self.block_size() as u64;
+        let meta = self.meta_offset();
+        let sb_blocks = self.sb.blocks as u64;
+        if sb_blocks.saturating_mul(blksz) > rep.image_len {
+            rep.err(format!(
+                "superblock blocks {} * block size {blksz} = {} exceeds image size {}",
+                self.sb.blocks,
+                sb_blocks.saturating_mul(blksz),
+                rep.image_len
+            ));
+        }
+        if meta >= rep.image_len {
+            rep.err(format!(
+                "meta_blkaddr {} (offset {meta}) beyond image size {}",
+                self.sb.meta_blkaddr, rep.image_len
+            ));
+            return Ok(());
+        }
+        let root_nid = self.root_nid();
+        match self.inode_offset_checked(root_nid) {
+            Ok(off) if off + 32 > rep.image_len => {
+                rep.err(format!(
+                    "root nid {root_nid} out of bounds (offset {off}, image size {})",
+                    rep.image_len
+                ));
+                return Ok(());
+            }
+            Err(e) => {
+                rep.err(format!("root nid {root_nid}: {e}"));
+                return Ok(());
+            }
+            _ => {}
+        }
+        let root = match self.read_inode(root_nid) {
+            Ok(i) => i,
+            Err(e) => {
+                rep.err(format!("root inode nid {root_nid}: {e}"));
+                return Ok(());
+            }
+        };
+        if !root.is_dir() {
+            rep.err(format!("root inode nid {root_nid} is not a directory"));
+        }
+
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut stack: Vec<(String, u64)> = vec![("/".to_string(), root_nid)];
+        while let Some((path, nid)) = stack.pop() {
+            if !seen.insert(nid) {
+                continue;
+            }
+            let inode = match self.read_inode(nid) {
+                Ok(i) => i,
+                Err(e) => {
+                    rep.err(format!("{path}: inode nid {nid}: {e}"));
+                    continue;
+                }
+            };
+            // nid / inode bounds.
+            if let Err(e) = self.inode_offset_checked(nid) {
+                rep.err(format!("{path}: {e}"));
+                continue;
+            }
+            let end = inode.tail_offset();
+            if end > rep.image_len {
+                rep.err(format!(
+                    "{path}: inode nid {nid} ends at {end} beyond image size {}",
+                    rep.image_len
+                ));
+                continue;
+            }
+            rep.inodes += 1;
+
+            // Xattrs (strict).
+            match self.xattrs_strict(&inode) {
+                Ok(xs) => {
+                    rep.xattrs += xs.len() as u64;
+                    let mut has_label = false;
+                    for (k, v) in &xs {
+                        if k == "security.selinux" {
+                            has_label = true;
+                            let s = String::from_utf8_lossy(v);
+                            let s = s.trim_end_matches('\0');
+                            if s.is_empty() {
+                                rep.err(format!(
+                                    "{path}: empty security.selinux value (nid {nid})"
+                                ));
+                            }
+                        }
+                    }
+                    if has_label {
+                        rep.labeled += 1;
+                    }
+                }
+                Err(e) => rep.err(format!("{path}: xattrs (nid {nid}): {e}")),
+            }
+
+            if inode.is_dir() {
+                rep.dirs += 1;
+                match self.read_dir(&inode) {
+                    Ok(entries) => {
+                        let mut prev: Option<String> = None;
+                        let mut names: HashSet<String> = HashSet::new();
+                        for e in &entries {
+                            if let Some(p) = &prev {
+                                if p.as_str() >= e.name.as_str() {
+                                    rep.err(format!(
+                                        "{path}: directory entries not sorted: '{p}' before '{}'",
+                                        e.name
+                                    ));
+                                }
+                            }
+                            prev = Some(e.name.clone());
+                            if !names.insert(e.name.clone()) {
+                                rep.err(format!("{path}: duplicate dirent '{}'", e.name));
+                            }
+                            let child_ok = match self.inode_offset_checked(e.nid) {
+                                Ok(off) => off + 32 <= rep.image_len,
+                                Err(_) => false,
+                            };
+                            if !child_ok {
+                                rep.err(format!(
+                                    "{path}/{}: dirent nid {} out of bounds (image size {})",
+                                    e.name, e.nid, rep.image_len
+                                ));
+                                continue;
+                            }
+                            match self.read_inode(e.nid) {
+                                Ok(ci) => {
+                                    let ft = file_type_of_mode(ci.mode);
+                                    if ft != e.file_type {
+                                        rep.err(format!(
+                                            "{path}/{}: dirent file_type {} != inode mode type {} (nid {})",
+                                            e.name, e.file_type, ft, e.nid
+                                        ));
+                                    }
+                                }
+                                Err(er) => {
+                                    rep.err(format!(
+                                        "{path}/{}: child inode nid {}: {er}",
+                                        e.name, e.nid
+                                    ));
+                                }
+                            }
+                            stack.push((join_path(&path, &e.name), e.nid));
+                        }
+                    }
+                    Err(e) => rep.err(format!("{path}: read_dir: {e}")),
+                }
+            } else if inode.is_symlink() {
+                rep.symlinks += 1;
+                match self.read_all(&inode) {
+                    Ok(data) => {
+                        if data.is_empty() {
+                            rep.err(format!("{path}: empty symlink target (nid {nid})"));
+                        }
+                        if data.len() as u64 != inode.size {
+                            rep.err(format!(
+                                "{path}: symlink target length {} != inode size {} (nid {nid})",
+                                data.len(),
+                                inode.size
+                            ));
+                        }
+                        if data.contains(&0) {
+                            rep.err(format!("{path}: symlink target contains NUL (nid {nid})"));
+                        }
+                    }
+                    Err(e) => rep.err(format!("{path}: symlink (nid {nid}): {e}")),
+                }
+            } else if inode.is_reg() {
+                rep.regular_files += 1;
+                match inode.datalayout {
+                    crate::erofs::COMPRESSED_FULL | crate::erofs::COMPRESSED_COMPACT => {
+                        rep.compressed_files += 1;
+                        if let Err(e) = self.verify_compressed(&inode, rep) {
+                            rep.err(format!(
+                                "{path}: compressed file (nid {nid}, size {}): {e}",
+                                inode.size
+                            ));
+                        }
+                    }
+                    crate::erofs::FLAT_PLAIN => {
+                        if inode.size > 0 {
+                            let start = (inode.raw_blkaddr as u64) << self.blkszbits();
+                            if start.saturating_add(inode.size) > rep.image_len {
+                                rep.err(format!(
+                                    "{path}: plain data {}..{} beyond image size {}",
+                                    start,
+                                    start.saturating_add(inode.size),
+                                    rep.image_len
+                                ));
+                            }
+                        }
+                        self.verify_plain_read(&inode, &path, rep);
+                    }
+                    crate::erofs::FLAT_INLINE | crate::erofs::CHUNK_BASED => {
+                        self.verify_plain_read(&inode, &path, rep);
+                    }
+                    other => rep.err(format!(
+                        "{path}: unknown datalayout {other} (nid {nid})"
+                    )),
+                }
+            } else {
+                rep.specials += 1;
+            }
+        }
+
+        // Packed inode (fragments live there).
+        let pnid = self.packed_nid();
+        if pnid != 0 {
+            match self.read_inode(pnid) {
+                Ok(pi) => {
+                    if let Err(e) = self.xattrs_strict(&pi) {
+                        rep.err(format!("packed inode nid {pnid}: xattrs: {e}"));
+                    }
+                    if let Err(e) = self.read_all(&pi) {
+                        rep.err(format!("packed inode nid {pnid}: data: {e}"));
+                    }
+                }
+                Err(e) => rep.err(format!("packed inode nid {pnid}: {e}")),
+            }
+        }
+
+        // security.selinux must be all-or-nothing across the tree.
+        if rep.labeled > 0 && rep.labeled < rep.inodes {
+            rep.err(format!(
+                "security.selinux present on only {} of {} inodes",
+                rep.labeled, rep.inodes
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_plain_read(&self, inode: &Inode, path: &str, rep: &mut VerifyReport) {
+        let mut sink = CountSink(0);
+        match self.read_file_to(inode, &mut sink) {
+            Ok(()) => {
+                if sink.0 != inode.size {
+                    rep.err(format!(
+                        "{path}: read {} bytes, inode size {} (nid {})",
+                        sink.0, inode.size, inode.nid
+                    ));
+                }
+            }
+            Err(e) => rep.err(format!("{path}: read (nid {}): {e}", inode.nid)),
+        }
+    }
+
+    fn verify_compressed(&self, inode: &Inode, rep: &mut VerifyReport) -> Result<()> {
+        use crate::erofs::zmap;
+        let zinode = self.z_inode(inode);
+        let info = zmap::load_info(self, &zinode)?;
+        let zero_padding = self.sb.feature_incompat & 0x1 != 0;
+        let mut packed: Option<Vec<u8>> = None;
+        let mut pos = 0u64;
+        while pos < inode.size {
+            let m = zmap::map_blocks_full(self, &zinode, &info, pos)?;
+            if m.m_la > pos {
+                return Err(DnaError::format(format!(
+                    "gap: extent starts at {} but logical offset is {pos}",
+                    m.m_la
+                )));
+            }
+            if m.m_llen == 0 {
+                return Err(DnaError::format(format!("zero-length extent at {pos}")));
+            }
+            let end = (m.m_la + m.m_llen).min(inode.size);
+            if end <= pos {
+                return Err(DnaError::format(format!(
+                    "extent [{}..{}) does not advance past {pos}",
+                    m.m_la,
+                    m.m_la + m.m_llen
+                )));
+            }
+            rep.compressed_extents += 1;
+            if m.fragment {
+                if self.is_packed_inode(inode.nid) {
+                    return Err(DnaError::format(
+                        "fragment should not exist in the packed inode",
+                    ));
+                }
+                let pnid = self.packed_nid();
+                if pnid == 0 {
+                    return Err(DnaError::format("fragment without packed inode"));
+                }
+                if packed.is_none() {
+                    let pi = self.read_inode(pnid)?;
+                    packed = Some(self.read_all(&pi)?);
+                }
+                let pk = packed.as_ref().unwrap();
+                let off = info.fragment_off + (pos - m.m_la);
+                let take = end - pos;
+                if off.saturating_add(take) > pk.len() as u64 {
+                    return Err(DnaError::format(format!(
+                        "fragment range {off}..{} beyond packed inode size {}",
+                        off.saturating_add(take),
+                        pk.len()
+                    )));
+                }
+            } else if !m.mapped {
+                // hole: reads as zeros
+            } else if m.m_algorithmformat == zmap::Z_EROFS_COMPRESSION_SHIFTED
+                || m.m_algorithmformat == zmap::Z_EROFS_COMPRESSION_INTERLACED
+            {
+                if m.m_pa.saturating_add(m.m_plen) > rep.image_len {
+                    return Err(DnaError::format(format!(
+                        "plain extent {}..{} beyond image size {}",
+                        m.m_pa,
+                        m.m_pa.saturating_add(m.m_plen),
+                        rep.image_len
+                    )));
+                }
+                if m.m_llen > m.m_plen {
+                    return Err(DnaError::format(format!(
+                        "plain extent llen {} > plen {}",
+                        m.m_llen, m.m_plen
+                    )));
+                }
+            } else {
+                if m.m_pa.saturating_add(m.m_plen) > rep.image_len {
+                    return Err(DnaError::format(format!(
+                        "pcluster {}..{} beyond image size {}",
+                        m.m_pa,
+                        m.m_pa.saturating_add(m.m_plen),
+                        rep.image_len
+                    )));
+                }
+                let plen = m.m_plen as usize;
+                let input = if plen == 0 {
+                    Vec::new()
+                } else {
+                    read_exact_vec(&self.file, m.m_pa, plen)?
+                };
+                if input.len() != plen {
+                    return Err(DnaError::format(format!(
+                        "short pcluster read at {}: wanted {plen} bytes, got {}",
+                        m.m_pa,
+                        input.len()
+                    )));
+                }
+                let mut inp: &[u8] = &input;
+                if zero_padding {
+                    if let Some(first) = inp.iter().position(|&b| b != 0) {
+                        inp = &inp[first..];
+                    } else if !inp.is_empty() {
+                        inp = &[];
+                    }
+                }
+                let out_len = m.m_llen as usize;
+                let out = crate::erofs::decompress::decompress_with_dict(
+                    m.m_algorithmformat,
+                    inp,
+                    out_len,
+                    m.partial_ref,
+                    self.lzma_dict_size(),
+                )?;
+                if out.len() != out_len {
+                    return Err(DnaError::format(format!(
+                        "pcluster at {} (alg {}) decoded {} of {} bytes",
+                        m.m_pa,
+                        m.m_algorithmformat,
+                        out.len(),
+                        out_len
+                    )));
+                }
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyReport {
+    pub image_len: u64,
+    pub block_size: u32,
+    pub blocks: u64,
+    pub inodes: u64,
+    pub regular_files: u64,
+    pub compressed_files: u64,
+    pub compressed_extents: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub specials: u64,
+    pub xattrs: u64,
+    pub labeled: u64,
+    pub errors: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+    fn err(&mut self, msg: impl Into<String>) {
+        self.errors.push(msg.into());
+    }
+}
+
+/// Walks every inode of an EROFS image and validates its structure:
+/// nid bounds, xattr parsing (incl. security.selinux consistency),
+/// symlink targets, sorted directory entries and full decompression of
+/// every compressed extent to `i_size`. Returns a summary; structural
+/// problems are collected in [`VerifyReport::errors`] (the function
+/// only returns `Err` when the image cannot be opened at all).
+pub fn verify_image(path: &Path) -> Result<VerifyReport> {
+    let r = ErofsReader::open(path)?;
+    let image_len = std::fs::metadata(path).map_err(DnaError::Io)?.len();
+    let mut rep = VerifyReport {
+        image_len,
+        block_size: r.block_size(),
+        blocks: r.sb.blocks as u64,
+        ..Default::default()
+    };
+    r.verify(&mut rep)?;
+    Ok(rep)
+}
+
+fn valid_xattr_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b > 0x20 && b < 0x7f)
+}
+
+fn file_type_of_mode(mode: u16) -> u8 {
+    match mode & 0o170000 {
+        0o040000 => crate::erofs::EROFS_FT_DIR,
+        0o100000 => crate::erofs::EROFS_FT_REG_FILE,
+        0o120000 => crate::erofs::EROFS_FT_SYMLINK,
+        0o020000 => crate::erofs::EROFS_FT_CHRDEV,
+        0o060000 => crate::erofs::EROFS_FT_BLKDEV,
+        0o010000 => crate::erofs::EROFS_FT_FIFO,
+        0o140000 => crate::erofs::EROFS_FT_SOCK,
+        _ => 0,
+    }
+}
+
+fn join_path(base: &str, name: &str) -> String {
+    if base.is_empty() || base == "/" {
+        format!("/{name}")
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+#[derive(Default)]
+struct CountSink(u64);
+
+impl Write for CountSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1090,6 +1670,8 @@ mod tests {
         let (label, caps) = r.security(&ino);
         assert_eq!(label.as_deref(), Some(test_image::SELINUX_LABEL));
         assert_eq!(caps, 0);
+        // The strict parser must agree with the lenient one on valid data.
+        assert_eq!(r.xattrs_strict(&ino).unwrap(), xs);
     }
 
     #[test]
@@ -1108,5 +1690,18 @@ mod tests {
         assert!(m1.hole);
         let m2 = r.map_blocks(&chunk, 8192).unwrap();
         assert!(!m2.hole);
+    }
+
+    #[test]
+    fn verify_reports_label_inconsistency() {
+        let (_d, path) = write_temp(&test_image::build());
+        let rep = verify_image(&path).unwrap();
+        // test_image labels only inline_file; the checker must flag it.
+        assert!(
+            rep.errors.iter().any(|e| e.contains("security.selinux")),
+            "{:#?}",
+            rep.errors
+        );
+        assert!(rep.inodes >= 6);
     }
 }
