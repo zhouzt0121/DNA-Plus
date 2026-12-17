@@ -135,7 +135,7 @@ files: crates/dna-core/src/ext4/writer.rs, crates/dna-core/src/ext4/mod.rs, crat
 check: cargo test -p dna-core ext4
 Same idea for ext4 (used for vendor_dlkm/odm etc.): roundtrip tests with the same generated tree (sizes around block and extent boundaries, files > 128 MiB sparse-ish data via a generator, symlinks short/long (fast vs slow symlink), >200-entry dirs needing htree or multi-block dirs, xattrs security.selinux + capabilities, fs_config and file_contexts), then extract with the ext4 reader and require byte-identical content, modes, owners, labels; also after `resize2fs -M`. Fix any writer/reader bug found. Keep each test under 10 s in release.
 
-## [ ] erofs-check-cli: wire `dna erofs-check` + make mkerofs actually parallel
+## [!] erofs-check-cli: wire `dna erofs-check` + make mkerofs actually parallel
 files: crates/dna-core/src/erofs/reader.rs, crates/dna-core/src/erofs/zcompress.rs, crates/dna-core/src/erofs/writer.rs, crates/dna-core/src/lz4hc.rs, crates/dna-cli/src/main.rs, crates/dna-cli/src/cmds/mod.rs
 check: cargo test -p dna-core erofs && cargo run -q --release -p dna-cli -- --help | grep -q erofs-check
 1) erofs-verify added the verifier in dna-core (reader.rs "Image verification") but `dna erofs-check <img>` is NOT in the CLI (`dna --help` has no such command). Add crates/dna-cli/src/cmds/erofs_check.rs and register it; exit code non-zero on any error; print inode/file counts and errors.
