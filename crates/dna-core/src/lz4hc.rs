@@ -7,13 +7,18 @@
 //! The encoder never panics on incompressible data; such input simply
 //! produces a literal-heavy block (callers may store it plain).
 //!
-//! Speed notes (mkerofs-speed):
-//! * [`Encoder`] is reusable state: the hash table is allocated once
-//!   and reset by recording touched slots (generation stamps), instead
-//!   of allocating/zeroing a head table plus a `prev` array sized to
-//!   the input on every call. `prev` entries are only ever read for
-//!   positions inserted during the current run, so stale entries from
-//!   previous runs are never observed.
+//! Performance notes (mkerofs-parallel):
+//! * Hash chains live in a 64 KiB-window ring (`prev[pos & 0xffff]`) and a
+//!   generation-tagged head table, so encoder state is allocated once per
+//!   thread and never zeroed or resized between calls (no per-call table
+//!   clearing, no `prev` array sized to the input).
+//! * Each position is hashed once: the match search starts from the previous
+//!   chain head and inserts the position in the same step. Lazy matching
+//!   carries the match it found forward instead of re-searching the same
+//!   position twice.
+//! * Search depth is bounded per level (level 9 = 256 attempts, matching the
+//!   reference `LZ4HC` preset) with an early exit once a match of `good_len`
+//!   bytes is found.
 //! * [`Encoder::compress_dest_size`] is a single-pass
 //!   compress-to-destSize in the spirit of `LZ4_compress_HC_destSize`:
 //!   it stops as soon as the next sequence (or the pending literals)
@@ -21,13 +26,20 @@
 //!   literal run to fit, and returns the number of input bytes
 //!   consumed. The produced bytes are always a valid LZ4 block for
 //!   exactly those consumed bytes.
-//! * Match extension compares 8 bytes at a time; long matches inside
-//!   a match are inserted sparsely; lazy matching is skipped once a
-//!   match is already long.
 //! * [`compress`]/[`compress_dest_size_cached`] reuse one encoder per
 //!   thread via thread-local storage.
 
 use std::cell::RefCell;
+
+/// Maximum LZ4 match offset, also the hash-chain ring size.
+const WIN_SIZE: usize = 65536;
+const WIN_MASK: usize = WIN_SIZE - 1;
+const NONE: u32 = u32::MAX;
+const LAST_LITERALS: usize = 5;
+const MF_LIMIT: usize = 12;
+const MAX_DISTANCE: usize = 65535;
+/// Matches at least this long skip the one-step lazy evaluation.
+const LAZY_MAX: usize = 128;
 
 /// Compresses `input` as a raw LZ4 block at the given HC level
 /// (clamped to 1..=12; 0 is treated as 9, the usual default).
@@ -78,38 +90,34 @@ fn normalize_level(level: i32) -> i32 {
     }
 }
 
-fn params(level: i32) -> (u32, usize, usize) {
-    // (hash_bits, max_chain_attempts, good_length)
+/// `(hash_bits, max_chain_attempts, good_len)` per level.
+fn params(level: i32) -> (u32, u32, u32) {
     match level.clamp(1, 12) {
-        1 => (14, 8, 32),
-        2 => (14, 16, 32),
-        3 => (14, 32, 64),
-        4 => (15, 64, 64),
-        5 => (15, 128, 128),
-        6 => (15, 256, 128),
-        7 => (16, 512, 256),
-        8 => (16, 1024, 256),
-        9 => (16, 512, 128),
-        10 => (16, 1024, 256),
-        11 => (17, 2048, 512),
-        _ => (17, 4096, 512),
+        1 => (14, 4, 16),
+        2 => (14, 8, 16),
+        3 => (15, 16, 16),
+        4 => (15, 32, 32),
+        5 => (16, 64, 32),
+        6 => (16, 128, 48),
+        7 => (16, 256, 64),
+        8 => (16, 256, 96),
+        9 => (16, 256, 128),
+        10 => (16, 512, 128),
+        11 => (17, 1024, 256),
+        _ => (17, 2048, 256),
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_u32(input: &[u8], pos: usize) -> u32 {
-    u32::from_le_bytes([
-        input[pos],
-        input[pos + 1],
-        input[pos + 2],
-        input[pos + 3],
-    ])
+    let b = &input[pos..pos + 4];
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-#[inline]
-fn hash_pos(input: &[u8], pos: usize, hash_bits: u32) -> usize {
-    let v = read_u32(input, pos).wrapping_mul(2654435761);
-    (v >> (32 - hash_bits)) as usize
+#[inline(always)]
+fn read_u64(input: &[u8], pos: usize) -> u64 {
+    let b = &input[pos..pos + 8];
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 fn write_len_ext(out: &mut Vec<u8>, mut len: usize) {
@@ -187,18 +195,12 @@ fn emit_sequence(out: &mut Vec<u8>, literals: &[u8], offset: usize, matchlen: us
 }
 
 /// Longest match length at `pos`/`cand`, given the first 4 bytes are
-/// equal and the match may not extend to `matchlimit`.
+/// equal and the match may not extend past `matchlimit`.
 #[inline]
 fn match_len(input: &[u8], cand: usize, pos: usize, matchlimit: usize) -> usize {
     let mut len = 4usize;
     while pos + len + 8 <= matchlimit {
-        let a = u64::from_le_bytes(
-            input[pos + len..pos + len + 8].try_into().unwrap(),
-        );
-        let b = u64::from_le_bytes(
-            input[cand + len..cand + len + 8].try_into().unwrap(),
-        );
-        let diff = a ^ b;
+        let diff = read_u64(input, pos + len) ^ read_u64(input, cand + len);
         if diff != 0 {
             return len + (diff.trailing_zeros() / 8) as usize;
         }
@@ -213,14 +215,17 @@ fn match_len(input: &[u8], cand: usize, pos: usize, matchlimit: usize) -> usize 
 /// Reusable LZ4HC encoder state. One instance should be kept per
 /// thread and reused across calls (see [`compress_dest_size_cached`]).
 pub struct Encoder {
-    head: Vec<i32>,
-    prev: Vec<i32>,
-    head_stamp: Vec<u32>,
-    touched: Vec<u32>,
+    /// `(generation << 32) | position`; a slot belongs to the current
+    /// run iff its generation tag matches `gen`.
+    head: Vec<u64>,
+    /// Hash-chain links for the 64 KiB window, indexed by `pos & 0xffff`.
+    /// Valid only for positions inserted during the current run (chains
+    /// start at `head`, which only holds current-run positions).
+    prev: Vec<u32>,
     gen: u32,
     hash_bits: u32,
-    attempts: usize,
-    good_len: usize,
+    attempts: u32,
+    good_len: u32,
 }
 
 impl Encoder {
@@ -228,10 +233,8 @@ impl Encoder {
         let (hash_bits, attempts, good_len) = params(normalize_level(level));
         let n = 1usize << hash_bits;
         Encoder {
-            head: vec![-1i32; n],
-            prev: Vec::new(),
-            head_stamp: vec![0u32; n],
-            touched: Vec::new(),
+            head: vec![0u64; n],
+            prev: vec![NONE; WIN_SIZE],
             gen: 0,
             hash_bits,
             attempts,
@@ -239,75 +242,83 @@ impl Encoder {
         }
     }
 
-    fn prepare(&mut self, input_len: usize) {
-        if self.prev.len() < input_len {
-            self.prev.resize(input_len, -1);
-        }
-        self.gen += 1;
-        if self.gen == u32::MAX {
-            self.head_stamp.iter_mut().for_each(|s| *s = 0);
+    #[inline]
+    fn prepare(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.head.fill(0);
             self.gen = 1;
         }
-        self.touched.clear();
     }
 
-    fn finish(&mut self) {
-        for &h in &self.touched {
-            self.head[h as usize] = -1;
-        }
-        self.touched.clear();
+    #[inline(always)]
+    fn hash(&self, input: &[u8], pos: usize) -> usize {
+        let v = read_u32(input, pos).wrapping_mul(2654435761);
+        (v >> (32 - self.hash_bits)) as usize
     }
 
+    /// Inserts `pos` into the chain for hash slot `h` and returns the
+    /// previous chain head (`NONE` if the slot is empty this run).
+    #[inline(always)]
+    fn insert(&mut self, input: &[u8], pos: usize, h: usize) -> u32 {
+        let _ = input;
+        let gen = self.gen;
+        let old = self.head[h];
+        let prev_pos = if (old >> 32) as u32 == gen {
+            old as u32
+        } else {
+            NONE
+        };
+        self.head[h] = ((gen as u64) << 32) | (pos as u64);
+        self.prev[pos & WIN_MASK] = prev_pos;
+        prev_pos
+    }
+
+    /// Longest match at `pos` among the chain starting at `cand`
+    /// (does not insert `pos`).
     #[inline]
-    fn insert(&mut self, input: &[u8], pos: usize) {
-        let h = hash_pos(input, pos, self.hash_bits);
-        if self.head_stamp[h] != self.gen {
-            self.head_stamp[h] = self.gen;
-            self.touched.push(h as u32);
-        }
-        self.prev[pos] = self.head[h];
-        self.head[h] = pos as i32;
-    }
-
-    /// Longest match at `pos` among the hash chain (does not insert `pos`).
-    fn find(&self, input: &[u8], pos: usize, matchlimit: usize) -> Option<(usize, usize)> {
-        let h = hash_pos(input, pos, self.hash_bits);
+    fn find(
+        &self,
+        input: &[u8],
+        pos: usize,
+        mut cand: u32,
+        matchlimit: usize,
+    ) -> Option<(u32, u32)> {
         let seq = read_u32(input, pos);
-        let mut cand = self.head[h];
-        let mut best_len = 0usize;
-        let mut best_off = 0usize;
+        let mut best_len = 3u32;
+        let mut best_off = 0u32;
         let mut tries = self.attempts;
-        while cand >= 0 && tries > 0 {
+        let good = self.good_len;
+        let total = self.attempts;
+        while cand != NONE && tries > 0 {
             tries -= 1;
             let c = cand as usize;
             if c >= pos {
                 break;
             }
             let off = pos - c;
-            if off > 65535 {
+            if off > MAX_DISTANCE {
                 break;
             }
             if read_u32(input, c) == seq {
-                let plausible = best_len == 0
-                    || pos + best_len >= matchlimit
-                    || input[c + best_len] == input[pos + best_len];
-                if plausible {
-                    let len = match_len(input, c, pos, matchlimit);
-                    if len >= 4 && len > best_len {
+                let bl = best_len as usize;
+                if bl < 4 || input[c + bl] == input[pos + bl] {
+                    let len = match_len(input, c, pos, matchlimit) as u32;
+                    if len > best_len {
                         best_len = len;
-                        best_off = off;
-                        if len >= self.good_len {
+                        best_off = off as u32;
+                        if len >= good {
                             break;
                         }
                         // A decent match already in hand: do not burn
                         // the whole chain budget looking for better.
-                        if len >= 32 && (self.attempts - tries) > 64 {
+                        if len >= 32 && total - tries > 64 {
                             break;
                         }
                     }
                 }
             }
-            cand = self.prev[c];
+            cand = self.prev[c & WIN_MASK];
         }
         if best_len >= 4 {
             Some((best_off, best_len))
@@ -327,6 +338,26 @@ impl Encoder {
         out
     }
 
+    /// Emits as many literals of `input[anchor..]` as fit in `cap` and
+    /// returns the new consumed position. Returns `anchor` unchanged
+    /// (and emits nothing) when the output is already at `cap`.
+    #[inline]
+    fn flush_literals(
+        &self,
+        out: &mut Vec<u8>,
+        input: &[u8],
+        anchor: usize,
+        cap: usize,
+    ) -> usize {
+        let rem = cap.saturating_sub(out.len());
+        if rem == 0 {
+            return anchor;
+        }
+        let l = max_fit_literals(rem).min(input.len() - anchor);
+        emit_literals_only(out, &input[anchor..anchor + l]);
+        anchor + l
+    }
+
     /// Single-pass compress-to-destSize. Returns bytes consumed;
     /// `out` becomes a valid LZ4 block for `input[..consumed]`.
     pub fn compress_dest_size(
@@ -338,122 +369,130 @@ impl Encoder {
         out.clear();
         let len = input.len();
         if len == 0 {
-            out.push(0);
+            if dst_cap >= 1 {
+                out.push(0);
+            }
             return 0;
         }
-        if len < 13 {
+        if len < MF_LIMIT + 1 {
             if lit_block_size(len) <= dst_cap {
                 emit_literals_only(out, input);
                 return len;
             }
-            let l = max_fit_literals(dst_cap).min(len);
-            emit_literals_only(out, &input[..l]);
-            return l;
+            return self.flush_literals(out, input, 0, dst_cap);
         }
 
-        self.prepare(len);
-        let matchlimit = len - 5;
-        let search_limit = len - 12;
+        self.prepare();
+        let matchlimit = len - LAST_LITERALS;
+        let search_limit = len - MF_LIMIT;
         let bounded = dst_cap != usize::MAX;
         let mut anchor = 0usize;
         let mut pos = 0usize;
-        let mut steps_since_check = 0u32;
+        // Positions below `next_free` are already inserted into the chain.
+        let mut next_free = 0usize;
+        // Match already found (and `pos` already inserted) for `pos`.
+        let mut pending: Option<(u32, u32)> = None;
+        let mut steps = 0u32;
 
         while pos <= search_limit {
-            let found = self.find(input, pos, matchlimit);
-            let (off, mlen) = match found {
+            let (off, mlen) = match pending.take() {
+                Some(v) => v,
                 None => {
-                    self.insert(input, pos);
-                    pos += 1;
-                    if bounded {
-                        steps_since_check += 1;
-                        if steps_since_check >= 128 {
-                            steps_since_check = 0;
-                            let pending = pos - anchor;
-                            if pending > 0
-                                && out.len() + lit_block_size(pending) > dst_cap
-                            {
-                                let l = max_fit_literals(
-                                    dst_cap.saturating_sub(out.len()),
-                                )
-                                .min(pending);
-                                emit_literals_only(out, &input[anchor..anchor + l]);
-                                let consumed = anchor + l;
-                                self.finish();
-                                return consumed;
+                    let h = self.hash(input, pos);
+                    let cand = self.insert(input, pos, h);
+                    next_free = pos + 1;
+                    match self.find(input, pos, cand, matchlimit) {
+                        Some(v) => v,
+                        None => {
+                            pos += 1;
+                            if bounded {
+                                steps += 1;
+                                if steps >= 128 {
+                                    steps = 0;
+                                    let lits = pos - anchor;
+                                    if lits > 0
+                                        && out.len() + lit_block_size(lits) > dst_cap
+                                    {
+                                        return self.flush_literals(
+                                            out, input, anchor, dst_cap,
+                                        );
+                                    }
+                                }
                             }
+                            continue;
                         }
                     }
-                    continue;
                 }
-                Some(v) => v,
             };
 
             // Lazy matching: one step ahead may give a longer match.
             // Skipped once the current match is already long.
-            if mlen < 256 && pos + 1 <= search_limit {
-                self.insert(input, pos);
-                if let Some((_noff, nlen)) = self.find(input, pos + 1, matchlimit) {
+            let mlen_us = mlen as usize;
+            if mlen_us < LAZY_MAX && pos + 1 <= search_limit {
+                let p1 = pos + 1;
+                let h1 = self.hash(input, p1);
+                let cand1 = self.insert(input, p1, h1);
+                next_free = p1 + 1;
+                if let Some((noff, nlen)) = self.find(input, p1, cand1, matchlimit) {
                     if nlen > mlen {
-                        pos += 1;
+                        pos = p1;
+                        pending = Some((noff, nlen));
                         continue;
                     }
                 }
-            } else {
-                self.insert(input, pos);
             }
 
             let litlen = pos - anchor;
-            if out.len() + seq_size(litlen, mlen) > dst_cap {
-                let l = max_fit_literals(dst_cap.saturating_sub(out.len())).min(litlen);
-                emit_literals_only(out, &input[anchor..anchor + l]);
-                let consumed = anchor + l;
-                self.finish();
-                return consumed;
+            if out.len() + seq_size(litlen, mlen_us) > dst_cap {
+                return self.flush_literals(out, input, anchor, dst_cap);
             }
+            emit_sequence(out, &input[anchor..pos], off as usize, mlen_us);
+            let match_end = pos + mlen_us;
 
-            emit_sequence(out, &input[anchor..pos], off, mlen);
-            let match_end = pos + mlen;
             // Insert positions inside the match so later matches can
-            // reference them. For very long matches insert sparsely
-            // (plus the tail position, which gives small offsets).
-            if mlen > 1 {
-                let step = if mlen > 1024 {
-                    16
-                } else if mlen > 128 {
-                    4
-                } else {
-                    1
-                };
-                let mut p = pos + 1;
-                while p + 1 < match_end {
-                    if p + 4 <= len {
-                        self.insert(input, p);
-                    }
-                    p += step;
+            // reference them. For very long matches insert densely near
+            // the head, sparsely in the middle and densely at the tail
+            // (which gives small offsets for the following sequences).
+            let mut p = next_free;
+            if match_end - p > 256 {
+                let dense_end = (p + 64).min(match_end);
+                while p < dense_end {
+                    let h = self.hash(input, p);
+                    self.insert(input, p, h);
+                    p += 1;
                 }
-                if step > 1 && match_end >= 2 {
-                    let p = match_end - 2;
-                    if p > pos && p + 4 <= len {
-                        self.insert(input, p);
-                    }
+                while p + 8 <= match_end {
+                    let h = self.hash(input, p);
+                    self.insert(input, p, h);
+                    p += 8;
+                }
+                let tail = match_end - 8;
+                if tail > p {
+                    p = tail;
+                }
+                while p < match_end {
+                    let h = self.hash(input, p);
+                    self.insert(input, p, h);
+                    p += 1;
+                }
+            } else {
+                while p < match_end {
+                    let h = self.hash(input, p);
+                    self.insert(input, p, h);
+                    p += 1;
                 }
             }
+            next_free = match_end;
             pos = match_end;
             anchor = pos;
         }
 
-        let pending = len - anchor;
-        if out.len() + lit_block_size(pending) <= dst_cap {
+        let lits = len - anchor;
+        if out.len() + lit_block_size(lits) <= dst_cap {
             emit_literals_only(out, &input[anchor..]);
-            self.finish();
             len
         } else {
-            let l = max_fit_literals(dst_cap.saturating_sub(out.len())).min(pending);
-            emit_literals_only(out, &input[anchor..anchor + l]);
-            let consumed = anchor + l;
-            self.finish();
-            consumed
+            self.flush_literals(out, input, anchor, dst_cap)
         }
     }
 }

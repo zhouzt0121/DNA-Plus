@@ -53,3 +53,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-13 17:44 pure-rust-zstd FAILED after 6 rounds: Drop the C zstd crate, use pure-Rust zstd everywhere
 - 2026-12-13 18:52 mkerofs-parallel CRASHED (RuntimeError: all Bailu models failed: HTTP Error 503: Service Unavailable): mkerofs lz4hc still ~1.7 MB/s, single-threaded
 - 2026-12-16 04:08 mkerofs-parallel CRASHED (RuntimeError: all Bailu models failed: HTTP Error 503: Service Unavailable): mkerofs lz4hc still ~1.7 MB/s, single-threaded
+- 2026-12-17 06:11 mkerofs-parallel done in 1 round(s) by bailu-2.9-preview: mkerofs lz4hc still ~1.7 MB/s, single-threaded
