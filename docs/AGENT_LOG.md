@@ -56,3 +56,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-17 06:11 mkerofs-parallel done in 1 round(s) by bailu-2.9-preview: mkerofs lz4hc still ~1.7 MB/s, single-threaded
 - 2026-12-17 06:31 pure-rust-zstd FAILED after 6 rounds: Drop the C zstd crate, use pure-Rust zstd everywhere
 - 2026-12-17 06:43 erofs-verify done in 1 round(s) by bailu-2.9-preview: `dna erofs-check` and real-world roundtrip tests
+- 2026-12-17 06:50 ext4-verify done in 1 round(s) by bailu-2.9-preview: mke2fs roundtrip on real-world-like trees
