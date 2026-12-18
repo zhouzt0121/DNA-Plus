@@ -12,7 +12,7 @@ TASKS = os.path.join(AG, "TASKS.md")
 LOG = os.path.join(ROOT, "docs", "AGENT_LOG.md")
 URL = "https://bailucode.com/openapi/v1/chat/completions"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
-MODELS = ["bailu-2.9-preview", "bailu-2.8", "bailu-2.8-free"]
+MODELS = ["bailu-2.9-preview", "bailu-2.8"]
 KEY = os.environ["BAILU_API_KEY"]
 MAX_ROUNDS = int(os.environ.get("MAX_ROUNDS", "6"))
 SYSTEM = open(os.path.join(AG, "SYSTEM.txt"), encoding="utf-8").read()
