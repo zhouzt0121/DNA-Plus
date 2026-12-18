@@ -20,6 +20,11 @@ use crate::{DnaError, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+// Root-inode ownership fix-ups (`fs_config` entry for "/", "" or
+// "<mount>/"), see the module docs in `tree.rs`.
+#[path = "tree.rs"]
+pub mod tree;
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------

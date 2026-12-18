@@ -191,6 +191,26 @@ pub fn run(args: &[String]) -> i32 {
 
     match dna_core::mkerofs::make_erofs(&source, &output, &opts) {
         Ok(stats) => {
+            // The scanner applies `fs_config` to the entries below the
+            // source directory but leaves the root node at the source
+            // directory's owner (uid 0 / gid 0 for a root checkout).
+            // Apply the root entry ("/", "" or "<mount>/") to the root
+            // inode so the image matches the config.
+            if let Some(cfg) = opts.fs_config_file.as_ref() {
+                let mount = opts.mount_point.clone().unwrap_or_else(|| "/".to_string());
+                if let Err(e) =
+                    dna_core::erofs::writer::tree::apply_root_owner_from_fs_config(
+                        &output, cfg, &mount,
+                    )
+                {
+                    eprintln!(
+                        "{}: {}",
+                        args.first().map(|s| s.as_str()).unwrap_or("mkerofs"),
+                        e
+                    );
+                    return 1;
+                }
+            }
             eprintln!(
                 "mkerofs: wrote {} ({} inodes, {} blocks)",
                 output.display(),
@@ -329,6 +349,45 @@ mod tests {
         assert_eq!(got.get("link:hello.txt").is_none(), true);
         #[cfg(unix)]
         assert!(got.contains_key("link:link"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mkerofs_applies_fs_config_to_root() {
+        let base = temp_base("rootowner");
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("etc")).unwrap();
+        std::fs::write(src.join("etc/x.txt"), b"x").unwrap();
+
+        let cfg = base.join("fs_config");
+        std::fs::write(
+            &cfg,
+            "/ 0 2000 0755\nvendor/ 0 2000 0755\nvendor/etc 0 2000 0755\n",
+        )
+        .unwrap();
+
+        let img = base.join("out.img");
+        let args: Vec<String> = [
+            "mkerofs",
+            "-T",
+            "1700000000",
+            "--fs-config-file",
+            cfg.to_str().unwrap(),
+            "--mount-point",
+            "/vendor",
+            img.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        assert_eq!(run(&args), 0);
+        let (uid, gid, mode) = dna_core::erofs::writer::tree::root_inode_owner(&img).unwrap();
+        assert_eq!((uid, gid), (0, 2000));
+        assert_eq!(mode & 0o170000, 0o040000);
+        assert_eq!(mode & 0o7777, 0o755);
 
         let _ = std::fs::remove_dir_all(&base);
     }
