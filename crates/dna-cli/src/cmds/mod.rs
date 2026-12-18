@@ -10,6 +10,7 @@ pub mod dat_br;
 pub mod mke2fs;
 pub mod resize2fs;
 pub mod mkerofs;
+pub mod erofs_check;
 pub mod lpunpack;
 pub mod lpmake;
 pub mod img2simg;
@@ -36,6 +37,7 @@ pub const TOOLS: &[&str] = &[
     "mke2fs",
     "resize2fs",
     "mkerofs",
+    "erofs-check",
     "lpunpack",
     "lpmake",
     "img2simg",
@@ -88,6 +90,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         "mke2fs" => mke2fs::run(args),
         "resize2fs" => resize2fs::run(args),
         "mkerofs" => mkerofs::run(args),
+        "erofs-check" => erofs_check::run(args),
         "lpunpack" => lpunpack::run(args),
         "lpmake" => lpmake::run(args),
         "img2simg" => img2simg::run(args),

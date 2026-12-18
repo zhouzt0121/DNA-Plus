@@ -58,3 +58,4 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-17 06:43 erofs-verify done in 1 round(s) by bailu-2.9-preview: `dna erofs-check` and real-world roundtrip tests
 - 2026-12-17 06:50 ext4-verify done in 1 round(s) by bailu-2.9-preview: mke2fs roundtrip on real-world-like trees
 - 2026-12-17 17:29 erofs-check-cli CRASHED (RuntimeError: all Bailu models failed: HTTP Error 404: Not Found): wire `dna erofs-check` + make mkerofs actually parallel
+- 2026-12-18 05:21 erofs-check-cli done in 2 round(s) by bailu-2.9-preview: wire `dna erofs-check` + make mkerofs actually parallel

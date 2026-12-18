@@ -13,6 +13,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mke2fs", "合成 ext4"),
     ("resize2fs", "调整 ext4 大小"),
     ("mkerofs", "合成 erofs"),
+    ("erofs-check", "校验 erofs 镜像"),
     ("lpunpack", "分解 super"),
     ("lpmake", "合成 super"),
     ("img2simg", "raw 转 sparse"),
@@ -23,11 +24,19 @@ const COMMANDS: &[(&str, &str)] = &[
     ("plugin", "插件管理: plugin list|info <name>|run <name> [args]"),
 ];
 
+/// Usage goes to stdout so `dna --help | grep <cmd>` works; error lines
+/// still go to stderr.
 fn print_usage() {
-    eprint!("Usage: dna <command> [args...]\n\n   DNA+ (Rust) — based on DNA-Android by tao1996\n\ncommands:\n");
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = write!(
+        out,
+        "Usage: dna <command> [args...]\n\n   DNA+ (Rust) — based on DNA-Android by tao1996\n\ncommands:\n"
+    );
     for (name, desc) in COMMANDS {
-        eprint!("  {:<12} {}\n", name, desc);
+        let _ = writeln!(out, "  {:<12} {}", name, desc);
     }
+    let _ = out.flush();
 }
 
 fn print_plugin_list(registry: &dna_core::plugin::PluginRegistry) {
@@ -134,6 +143,7 @@ fn main() {
         "mke2fs" => cmds::mke2fs::run(rest),
         "resize2fs" => cmds::resize2fs::run(rest),
         "mkerofs" => cmds::mkerofs::run(rest),
+        "erofs-check" | "erofs_check" => cmds::erofs_check::run(rest),
         "lpunpack" => cmds::lpunpack::run(rest),
         "lpmake" => cmds::lpmake::run(rest),
         "img2simg" => cmds::img2simg::run(rest),

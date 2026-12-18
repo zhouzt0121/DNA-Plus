@@ -11,7 +11,7 @@ use crate::erofs::{
     EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE,
     EROFS_INODE_EXTENDED_SIZE, EROFS_SUPER_BLOCK_SIZE, EROFS_SUPER_OFFSET, INCOMPAT_BIG_PCLUSTER,
     INCOMPAT_COMPR_CFGS, INCOMPAT_ZERO_PADDING, SB_CHKSUM, XATTR_NAME_INDEX_SECURITY,
-    XATTR_NAME_INDEX_TRUSTED, XATTR_NAME_INDEX_USER, XATTR_NAME_INDEX_LUSTRE,
+    XATTR_NAME_INDEX_USER, XATTR_NAME_INDEX_LUSTRE,
     XATTR_NAME_INDEX_POSIX_ACL_ACCESS, XATTR_NAME_INDEX_POSIX_ACL_DEFAULT,
     COMPRESSED_FULL, FLAT_INLINE, FLAT_PLAIN,
 };
@@ -136,6 +136,25 @@ fn read_node_data(tree: &Tree, idx: usize) -> Result<Vec<u8>> {
         }
     }
     Ok(Vec::new())
+}
+
+/// Size hint (no read) used to pick the compression strategy: big files
+/// are compressed as one segment-parallel unit, small files go through
+/// the per-file thread pool.
+fn node_size_hint(tree: &Tree, idx: usize) -> u64 {
+    let node = &tree.nodes[idx];
+    if let Some(d) = &node.data {
+        return d.len() as u64;
+    }
+    if node.size > 0 {
+        return node.size;
+    }
+    if let Some(src) = &node.src {
+        if let Ok(md) = std::fs::metadata(src) {
+            return md.len();
+        }
+    }
+    0
 }
 
 fn node_rdev(tree: &Tree, idx: usize) -> u32 {
@@ -299,6 +318,7 @@ fn dir_block_bytes(block: &[DirEnt], nids: &HashMap<usize, u64>) -> Vec<u8> {
 // Layout records
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 struct Layout {
     canon: usize,
     nid: u64,
@@ -360,12 +380,20 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
     // Compressed files are compressed during the layout pass so that
     // their zmap size is known when inode extents are reserved.
     //
-    // mkerofs-speed: files are read + compressed in parallel across
+    // mkerofs-parallel: files are read + compressed in parallel across
     // scoped worker threads (std only). Each file's compression is a
     // pure function of its bytes and the options (the LZ4HC encoder
     // state is per-thread and fully reset between calls), results are
     // collected by canonical index and consumed in walk order below,
     // so the output image is deterministic regardless of scheduling.
+    //
+    // erofs-check-cli: big files are compressed one at a time with
+    // `compress_file_parallel`, which splits the file into independent
+    // lcluster-aligned segments and compresses them on all cores. The
+    // assembled bytes are identical to the serial `compress_file`
+    // (asserted by `zcompress::tests::parallel_matches_serial`). This
+    // is what makes a tree dominated by a few multi-hundred-MB files
+    // use more than one core.
     let mut compressed: HashMap<usize, crate::erofs::zcompress::ZFile> = HashMap::new();
     if let Some(comp) = &o.compression {
         let zo = crate::erofs::zcompress::ZCompressOpts {
@@ -384,6 +412,32 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
                 tasks.push(idx);
             }
         }
+        let total_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        // Big files: one file at a time, segments on all cores.
+        // Small files: many files at a time, one core each.
+        const BIG_FILE_BYTES: u64 = 8 << 20;
+        let mut big: Vec<usize> = Vec::new();
+        let mut small: Vec<usize> = Vec::new();
+        for &idx in &tasks {
+            if node_size_hint(tree, idx) >= BIG_FILE_BYTES {
+                big.push(idx);
+            } else {
+                small.push(idx);
+            }
+        }
+        for &idx in &big {
+            let data = read_node_data(tree, idx)?;
+            if (data.len() as u64) < blksz as u64 {
+                continue;
+            }
+            if let Some(zf) =
+                crate::erofs::zcompress::compress_file_parallel(&data, &zo, total_threads)?
+            {
+                compressed.insert(idx, zf);
+            }
+        }
         let compress_one = |idx: usize, zo: &crate::erofs::zcompress::ZCompressOpts| -> Result<Option<crate::erofs::zcompress::ZFile>> {
             let data = read_node_data(tree, idx)?;
             if (data.len() as u64) < blksz as u64 {
@@ -391,19 +445,16 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             }
             crate::erofs::zcompress::compress_file(&data, zo)
         };
-        let nthreads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(tasks.len().max(1));
+        let nthreads = total_threads.min(small.len().max(1));
         if nthreads <= 1 {
-            for &idx in &tasks {
+            for &idx in &small {
                 if let Some(zf) = compress_one(idx, &zo)? {
                     compressed.insert(idx, zf);
                 }
             }
         } else {
-            let chunk_size = tasks.len().div_ceil(nthreads).max(1);
-            let chunks: Vec<&[usize]> = tasks.chunks(chunk_size).collect();
+            let chunk_size = small.len().div_ceil(nthreads).max(1);
+            let chunks: Vec<&[usize]> = small.chunks(chunk_size).collect();
             let results: Vec<Result<Vec<(usize, Option<crate::erofs::zcompress::ZFile>)>>> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(chunks.len());
@@ -482,7 +533,7 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
         let mut plain_data: Vec<u8> = Vec::new();
         let mut dir_blocks: Vec<Vec<DirEnt>> = Vec::new();
         let mut size: u64 = 0;
-        let mut zfile: Option<crate::erofs::zcompress::ZFile> = compressed.remove(&idx);
+        let zfile: Option<crate::erofs::zcompress::ZFile> = compressed.remove(&idx);
 
         if is_dir(mode) {
             let parent = if node.parent == idx || node.parent >= tree.nodes.len() {
@@ -554,7 +605,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
             layout_kind = FLAT_INLINE;
             inline_data = target;
         } else if is_special(mode) {
-            size = 0;
             layout_kind = FLAT_PLAIN;
         } else if is_reg(mode) {
             if zfile.is_some() {
@@ -592,7 +642,6 @@ pub fn write_image(tree: &Tree, out: &Path, o: &WriterOptions) -> Result<WriteSt
                 }
             }
         } else {
-            size = 0;
             layout_kind = FLAT_PLAIN;
         }
 

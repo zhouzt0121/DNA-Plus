@@ -10,24 +10,35 @@
 //!   lclusters) whose compressed size fits the pcluster budget
 //!   `P = max_pcluster_blocks` blocks and which saves at least one block
 //!   versus storing `k` blocks plain (`ceil(csize/blksz) < k`).  If no
-//!   `k >= 2` works, one PLAIN lcluster (raw block) is emitted for that
-//!   block.  This is the fixed-output ("lz4_0padding" /
-//!   compress-to-destSize style) packing used by erofs-utils: each
-//!   pcluster is filled with as much input as fits the `P * blksz`
-//!   output budget (see `-C <bytes>` in mkerofs, which sets
-//!   `max_pcluster_blocks = bytes / blksz`; values > 1 set the
-//!   BIG_PCLUSTER feature).
-//! * Speed (mkerofs-speed): LZ4HC uses a true single-pass
-//!   compress-to-destSize (`crate::lz4hc::compress_dest_size_cached`,
-//!   per-thread reused encoder state): one pass over the remaining
-//!   input finds how much fits the budget, the consumed length is
-//!   rounded down to a block boundary, and one exact-length second
-//!   pass produces the pcluster. That is at most two compressions per
-//!   pcluster instead of a binary search that recompressed (and
-//!   cloned) ever-larger prefixes. The other algorithms use an
-//!   exponential-probe + binary search bounded by the first
-//!   non-fitting probe (never compressing multi-megabyte prefixes
-//!   just to locate a 64 KiB pcluster), with no cache clones.
+//!   `k >= 2` works, PLAIN lclusters (raw blocks) are emitted.  This is
+//!   the fixed-output ("lz4_0padding" / compress-to-destSize style)
+//!   packing used by erofs-utils: each pcluster is filled with as much
+//!   input as fits the `P * blksz` output budget (see `-C <bytes>` in
+//!   mkerofs, which sets `max_pcluster_blocks = bytes / blksz`; values
+//!   > 1 set the BIG_PCLUSTER feature).
+//! * Segments (erofs-check-cli): the file is split into independent
+//!   lcluster-aligned segments of `SEGMENT_BYTES` input.  Every pcluster
+//!   stays inside one segment, each segment is compressed by a pure
+//!   function of its own bytes, and the extents are assembled in order,
+//!   so [`compress_file`] (serial) and [`compress_file_parallel`]
+//!   (segments on worker threads) produce byte-identical images.  A
+//!   segment boundary can only force one extra pcluster break, which
+//!   costs at most one pcluster's worth of ratio per 4 MiB.
+//! * Speed (mkerofs-speed / erofs-check-cli): LZ4HC uses a true
+//!   single-pass compress-to-destSize (`crate::lz4hc::compress_dest_size_cached`,
+//!   per-thread reused encoder state).  One pass over the remaining
+//!   input finds how much fits the budget; the lcluster count of the
+//!   result is then verified with at most two exact-length passes
+//!   (`k_max` and the smallest k the linear estimate says can save).
+//!   The old code decremented k one lcluster at a time and recompressed
+//!   every time, and on incompressible input (APKs, already-deflated
+//!   data) that meant ~20 full 60 KiB compressions per 4 KiB lcluster
+//!   before it finally stored the block plain.
+//! * Incompressible windows: a fast LZ4 probe over the next budget-sized
+//!   window decides whether any compression is possible at all.  When it
+//!   cannot shrink the window, `P` plain lclusters are emitted in bulk
+//!   with no HC work, which is what makes a vendor tree of already
+//!   compressed files fast (fast LZ4 speed instead of HC speed).
 //! * A compressed pcluster occupies exactly `ceil(csize/blksz)` blocks
 //!   (`<= P`).  With `zero_padding` the compressed bytes are right-aligned
 //!   in the pcluster (leading zeros), as EROFS `LZ4_0PADDING` /
@@ -60,6 +71,8 @@
 //! pb=2, no end marker, first byte replaced by `!props`).
 
 use std::io::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::{DnaError, Result};
 
@@ -85,6 +98,12 @@ const TYPE_HEAD2: u16 = 3;
 const ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
 /// `Z_EROFS_LI_D0_CBLKCNT`.
 const LI_D0_CBLKCNT: u16 = 1 << 11;
+
+/// Input bytes per independent compression segment. Segments are
+/// compressed on their own and assembled in order, so the serial and
+/// the parallel path produce identical bytes. Depends only on the
+/// block size (never on the thread count).
+const SEGMENT_BYTES: usize = 4 << 20;
 
 /// Maps an internal algorithm id to the on-disk algorithm id.
 pub fn disk_alg(alg: u8) -> u8 {
@@ -244,13 +263,22 @@ fn ceil_blocks(len: usize, blksz: usize) -> u32 {
 fn push_plain(extents: &mut Vec<Extent>, data: &[u8], start: usize, blksz: usize) {
     let end = start.saturating_add(blksz).min(data.len());
     let mut bytes = vec![0u8; blksz];
-    bytes[..end - start].copy_from_slice(&data[start..end]);
+    if start < end {
+        bytes[..end - start].copy_from_slice(&data[start..end]);
+    }
     extents.push(Extent {
         input_lclusters: 1,
         pblocks: 1,
         plain: true,
         bytes,
     });
+}
+
+/// Emits `k` plain lclusters starting at `start` in one step.
+fn push_plain_run(extents: &mut Vec<Extent>, data: &[u8], start: usize, k: u32, blksz: usize) {
+    for i in 0..k {
+        push_plain(extents, data, start + i as usize * blksz, blksz);
+    }
 }
 
 fn push_compressed(
@@ -357,180 +385,169 @@ fn find_generic(
     }
 }
 
-/// Compresses one file. Returns `None` when the file is smaller than one
-/// block or when compression would not save at least one block overall
-/// (the caller then stores it uncompressed).
-pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
-    if !(9..=16).contains(&o.blkszbits) {
-        return Err(DnaError::invalid(format!(
-            "invalid blkszbits {}",
-            o.blkszbits
-        )));
+/// Cheap incompressibility probe: fast LZ4 over the next budget-sized
+/// window. If even fast LZ4 cannot shrink it, the window is stored as
+/// plain lclusters in bulk (no HC work at all).
+fn incompressible_window(rest: &[u8], budget_bytes: usize) -> bool {
+    let probe_len = rest.len().min(budget_bytes);
+    if probe_len == 0 {
+        return false;
     }
-    if o.max_pcluster_blocks == 0 {
-        return Err(DnaError::invalid("max_pcluster_blocks must be >= 1"));
-    }
-    if o.alg > ALG_LZ4HC {
-        return Err(DnaError::invalid(format!(
-            "unknown compression algorithm {}",
-            o.alg
-        )));
-    }
+    let out = lz4_flex::block::compress(&rest[..probe_len]);
+    out.len() >= probe_len
+}
+
+/// Compresses one independent segment. `seg` is either a whole number of
+/// lclusters (interior segment) or ends with the partial file tail (last
+/// segment). The returned extents cover exactly `ceil(seg.len()/blksz)`
+/// lclusters and every pcluster stays inside the segment.
+fn compress_segment(seg: &[u8], o: &ZCompressOpts) -> Result<Vec<Extent>> {
     let blksz = 1usize << o.blkszbits;
-    if data.len() < blksz {
-        return Ok(None);
-    }
-    let n_lclusters = ((data.len() + blksz - 1) / blksz) as u32;
-    let budget = o.max_pcluster_blocks as usize;
-    let budget_bytes = budget.saturating_mul(blksz);
+    let budget_bytes = (o.max_pcluster_blocks as usize).saturating_mul(blksz);
+    let n_lclusters = ((seg.len() + blksz - 1) / blksz) as u32;
     let hc = hc_level(o.alg, o.level);
 
     let mut extents: Vec<Extent> = Vec::new();
-    let mut pos_lc: u32 = 0;
     let mut buf: Vec<u8> = Vec::new();
+    let mut pos_lc: u32 = 0;
 
     while pos_lc < n_lclusters {
-        let remaining = n_lclusters - pos_lc;
+        let remaining_lc = n_lclusters - pos_lc;
         let start = pos_lc as usize * blksz;
-        let remaining_bytes = data.len() - start;
+        let remaining_bytes = seg.len() - start;
 
-        let mut handled = false;
+        // Bulk plain fast path for already-compressed data.
+        if remaining_lc >= 2 && incompressible_window(&seg[start..], budget_bytes) {
+            let k = remaining_lc.min(o.max_pcluster_blocks).max(1);
+            push_plain_run(&mut extents, seg, start, k, blksz);
+            pos_lc += k;
+            continue;
+        }
+
         if let Some(lvl) = hc {
-            // Single-pass destSize over the rest of the file: stops
+            // Single-pass destSize over the rest of the segment: stops
             // once the output budget is full, so incompressible tails
             // are not scanned to EOF.
             let consumed = crate::lz4hc::compress_dest_size_cached(
-                &data[start..],
+                &seg[start..],
                 budget_bytes,
                 lvl,
                 &mut buf,
             );
             if consumed >= remaining_bytes {
-                // Whole remainder fits the budget: `buf` is its exact
-                // compression (final pcluster, possibly with tail).
-                if remaining >= 2 && buf.len() <= budget_bytes {
-                    let pblocks = ceil_blocks(buf.len(), blksz);
-                    if pblocks < remaining {
-                        push_compressed(
-                            &mut extents,
-                            &buf,
-                            remaining,
-                            pblocks,
-                            blksz,
-                            o.zero_padding,
-                        );
-                        pos_lc = n_lclusters;
-                        handled = true;
-                    }
-                }
-                if !handled {
-                    // Rare: fits but does not save (small remainder).
-                    match find_generic(
-                        data, start, pos_lc, remaining, blksz, budget_bytes, o.alg,
-                        o.level,
-                    )? {
-                        Some((k, comp, pblocks)) => {
-                            push_compressed(
-                                &mut extents, &comp, k, pblocks, blksz,
-                                o.zero_padding,
-                            );
-                            pos_lc += k;
-                        }
-                        None => {
-                            push_plain(&mut extents, data, start, blksz);
-                            pos_lc += 1;
-                        }
-                    }
-                    handled = true;
-                }
-            } else {
-                let mut k = (consumed / blksz) as u32;
-                if k < 2 {
-                    push_plain(&mut extents, data, start, blksz);
-                    pos_lc += 1;
-                    handled = true;
-                } else {
-                    let mut chosen: Option<(u32, u32)> = None;
-                    let mut tries = 0u32;
-                    while k >= 2 && tries < 16 {
-                        tries += 1;
-                        let want = k as usize * blksz;
-                        let c2 = crate::lz4hc::compress_dest_size_cached(
-                            &data[start..start + want],
-                            budget_bytes,
-                            lvl,
-                            &mut buf,
-                        );
-                        if c2 == want && buf.len() <= budget_bytes {
-                            let pblocks = ceil_blocks(buf.len(), blksz);
-                            if pblocks < k {
-                                chosen = Some((k, pblocks));
-                                break;
-                            }
-                        }
-                        k -= 1;
-                    }
-                    match chosen {
-                        Some((k, pblocks)) => {
-                            push_compressed(
-                                &mut extents, &buf, k, pblocks, blksz,
-                                o.zero_padding,
-                            );
-                            pos_lc += k;
-                        }
-                        None => {
-                            // Bounded retries exhausted (pathological
-                            // near-budget data): fall back to the
-                            // bracketed generic search for this spot.
-                            match find_generic(
-                                data, start, pos_lc, remaining, blksz,
-                                budget_bytes, o.alg, o.level,
-                            )? {
-                                Some((k, comp, pblocks)) => {
-                                    push_compressed(
-                                        &mut extents, &comp, k, pblocks, blksz,
-                                        o.zero_padding,
-                                    );
-                                    pos_lc += k;
-                                }
-                                None => {
-                                    push_plain(&mut extents, data, start, blksz);
-                                    pos_lc += 1;
-                                }
-                            }
-                        }
-                    }
-                    handled = true;
+                // Whole remainder (incl. any partial tail) fits the
+                // budget: `buf` is its exact compression.
+                let pblocks = ceil_blocks(buf.len(), blksz);
+                if remaining_lc >= 2 && buf.len() <= budget_bytes && pblocks < remaining_lc {
+                    push_compressed(
+                        &mut extents,
+                        &buf,
+                        remaining_lc,
+                        pblocks,
+                        blksz,
+                        o.zero_padding,
+                    );
+                    pos_lc = n_lclusters;
+                    continue;
                 }
             }
-        }
-        if handled {
+
+            // `buf` is the exact compression of `consumed` input bytes.
+            // The linear estimate `c_per_lc` bytes of output per
+            // lcluster tells us (a) whether any k can save a block at
+            // all and (b) the smallest k that can. Verify at most two
+            // candidates with an exact-length pass.
+            let k_fit = (consumed / blksz) as u32;
+            let k_max = k_fit.min(remaining_lc);
+            let mut chosen: Option<(u32, u32)> = None;
+            if k_max >= 2 && k_fit >= 1 {
+                let c_per_lc = (buf.len() + k_fit as usize - 1) / k_fit as usize;
+                if c_per_lc < blksz {
+                    let gain = blksz - c_per_lc;
+                    let need = ((blksz + gain - 1) / gain) as u32;
+                    if need <= k_max {
+                        let cands: [u32; 2] = [k_max, need];
+                        let n = if need == k_max { 1 } else { 2 };
+                        for &k in &cands[..n] {
+                            let want = (k as usize * blksz).min(remaining_bytes);
+                            if want <= blksz {
+                                continue;
+                            }
+                            let c2 = crate::lz4hc::compress_dest_size_cached(
+                                &seg[start..start + want],
+                                budget_bytes,
+                                lvl,
+                                &mut buf,
+                            );
+                            if c2 == want && buf.len() <= budget_bytes {
+                                let pblocks = ceil_blocks(buf.len(), blksz);
+                                if pblocks < k {
+                                    chosen = Some((k, pblocks));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match chosen {
+                Some((k, pblocks)) => {
+                    push_compressed(
+                        &mut extents,
+                        &buf,
+                        k,
+                        pblocks,
+                        blksz,
+                        o.zero_padding,
+                    );
+                    pos_lc += k;
+                }
+                None => {
+                    // Nothing saves at this spot: store the window plain.
+                    let k = remaining_lc.min(o.max_pcluster_blocks).max(1);
+                    push_plain_run(&mut extents, seg, start, k, blksz);
+                    pos_lc += k;
+                }
+            }
             continue;
         }
+
         match find_generic(
-            data, start, pos_lc, remaining, blksz, budget_bytes, o.alg, o.level,
+            seg,
+            start,
+            pos_lc,
+            remaining_lc,
+            blksz,
+            budget_bytes,
+            o.alg,
+            o.level,
         )? {
             Some((k, comp, pblocks)) => {
                 push_compressed(&mut extents, &comp, k, pblocks, blksz, o.zero_padding);
                 pos_lc += k;
             }
             None => {
-                push_plain(&mut extents, data, start, blksz);
+                push_plain(&mut extents, seg, start, blksz);
                 pos_lc += 1;
             }
         }
     }
+    Ok(extents)
+}
 
+/// Serialises extents (in order) into a [`ZFile`], or `None` when the
+/// result would not save any block overall.
+fn assemble(extents: &[Extent], n_lclusters: u32, o: &ZCompressOpts, blksz: usize) -> Option<ZFile> {
     let nblocks: u32 = extents.iter().map(|e| e.pblocks).sum();
     if nblocks >= n_lclusters {
-        return Ok(None);
+        return None;
     }
     let big_pcluster = extents.iter().any(|e| !e.plain && e.pblocks > 1);
 
     let mut out_data: Vec<u8> = Vec::with_capacity(nblocks as usize * blksz);
     let mut indexes: Vec<[u8; 8]> = Vec::with_capacity(n_lclusters as usize);
     let mut rel_blk: u32 = 0;
-    for e in &extents {
+    for e in extents {
         if e.plain {
             let mut di = [0u8; 8];
             di[0..2].copy_from_slice(&TYPE_PLAIN.to_le_bytes());
@@ -579,12 +596,129 @@ pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
         meta.extend_from_slice(di);
     }
 
-    Ok(Some(ZFile {
+    Some(ZFile {
         meta,
         data: out_data,
         nblocks,
         big_pcluster,
-    }))
+    })
+}
+
+fn segment_lclusters(blksz: usize) -> u32 {
+    (SEGMENT_BYTES / blksz).max(1) as u32
+}
+
+/// Validates options and returns `(blksz, n_lclusters)`; `n_lclusters`
+/// is 0 when the input is smaller than one block (caller returns
+/// `Ok(None)`).
+fn prep(data: &[u8], o: &ZCompressOpts) -> Result<(usize, u32)> {
+    if !(9..=16).contains(&o.blkszbits) {
+        return Err(DnaError::invalid(format!(
+            "invalid blkszbits {}",
+            o.blkszbits
+        )));
+    }
+    if o.max_pcluster_blocks == 0 {
+        return Err(DnaError::invalid("max_pcluster_blocks must be >= 1"));
+    }
+    if o.alg > ALG_LZ4HC {
+        return Err(DnaError::invalid(format!(
+            "unknown compression algorithm {}",
+            o.alg
+        )));
+    }
+    let blksz = 1usize << o.blkszbits;
+    if data.len() < blksz {
+        return Ok((blksz, 0));
+    }
+    let n_lclusters = ((data.len() + blksz - 1) / blksz) as u32;
+    Ok((blksz, n_lclusters))
+}
+
+/// Compresses one file. Returns `None` when the file is smaller than one
+/// block or when compression would not save at least one block overall
+/// (the caller then stores it uncompressed).
+///
+/// The file is split into independent lcluster-aligned segments and
+/// compressed sequentially; [`compress_file_parallel`] produces exactly
+/// the same bytes with the segments on worker threads.
+pub fn compress_file(data: &[u8], o: &ZCompressOpts) -> Result<Option<ZFile>> {
+    let (blksz, n_lclusters) = prep(data, o)?;
+    if n_lclusters == 0 {
+        return Ok(None);
+    }
+    let seg_lc = segment_lclusters(blksz);
+    let mut extents: Vec<Extent> = Vec::new();
+    let mut start_lc = 0u32;
+    while start_lc < n_lclusters {
+        let count = (n_lclusters - start_lc).min(seg_lc);
+        let start = start_lc as usize * blksz;
+        let end = ((start_lc + count) as usize * blksz).min(data.len());
+        extents.extend(compress_segment(&data[start..end], o)?);
+        start_lc += count;
+    }
+    Ok(assemble(&extents, n_lclusters, o, blksz))
+}
+
+/// Same as [`compress_file`], but the independent segments are
+/// compressed concurrently on up to `threads` worker threads. The
+/// result is byte-identical to the serial path because each segment is
+/// a pure function of its own input bytes.
+pub fn compress_file_parallel(
+    data: &[u8],
+    o: &ZCompressOpts,
+    threads: usize,
+) -> Result<Option<ZFile>> {
+    let (blksz, n_lclusters) = prep(data, o)?;
+    if n_lclusters == 0 {
+        return Ok(None);
+    }
+    let seg_lc = segment_lclusters(blksz);
+    let n_segments = n_lclusters.div_ceil(seg_lc) as usize;
+    let threads = threads.max(1).min(n_segments);
+    if threads <= 1 {
+        return compress_file(data, o);
+    }
+
+    let next = AtomicUsize::new(0);
+    let collected: Mutex<Vec<(usize, Vec<Extent>)>> =
+        Mutex::new(Vec::with_capacity(n_segments));
+    let failure: Mutex<Option<DnaError>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n_segments {
+                    break;
+                }
+                let start_lc = i as u32 * seg_lc;
+                let count = (n_lclusters - start_lc).min(seg_lc);
+                let start = start_lc as usize * blksz;
+                let end = ((start_lc + count) as usize * blksz).min(data.len());
+                match compress_segment(&data[start..end], o) {
+                    Ok(ext) => collected.lock().unwrap().push((i, ext)),
+                    Err(e) => {
+                        let mut f = failure.lock().unwrap();
+                        if f.is_none() {
+                            *f = Some(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = failure.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut items = collected.into_inner().unwrap();
+    items.sort_by_key(|(i, _)| *i);
+    let mut extents: Vec<Extent> = Vec::new();
+    for (_, ext) in items {
+        extents.extend(ext);
+    }
+    Ok(assemble(&extents, n_lclusters, o, blksz))
 }
 
 #[cfg(test)]
@@ -651,10 +785,14 @@ mod tests {
             .unwrap()
             .unwrap_or_else(|| panic!("alg {alg} maxp {max_pcluster_blocks}: expected Some"));
         assert!(zf.data.len() as u64 == (zf.nblocks as u64) << BLKSZBITS);
-        zf.relocate(1);
-
-        let mut img = vec![0u8; BLKSZ];
-        img[64..64 + zf.meta.len()].copy_from_slice(&zf.meta);
+        // The zmap header + all lcluster indexes live at offset 64 and
+        // can span several blocks for a big file; the data starts at the
+        // next block boundary and the indexes are relocated to it.
+        let meta_end = 64 + zf.meta.len();
+        let base_blocks = meta_end.div_ceil(BLKSZ).max(1);
+        zf.relocate(base_blocks as u32);
+        let mut img = vec![0u8; base_blocks * BLKSZ];
+        img[64..meta_end].copy_from_slice(&zf.meta);
         img.extend_from_slice(&zf.data);
         let reader = MemReader(img);
 
@@ -904,5 +1042,36 @@ mod tests {
         assert_eq!(zf.meta[7], 0);
         assert!(zf.meta[8..16].iter().all(|&b| b == 0));
         assert!(!zf.big_pcluster);
+    }
+
+    /// erofs-check-cli: parallel segment compression must be
+    /// byte-identical to the serial path, for every thread count.
+    #[test]
+    fn parallel_matches_serial() {
+        // > 1 segment (4 MiB): zeros, a repeated 4 KiB pattern and an
+        // incompressible tail, like a mixed vendor file.
+        let mut data: Vec<u8> = Vec::with_capacity(5 * 1024 * 1024);
+        data.extend(std::iter::repeat(0u8).take(2 * 1024 * 1024));
+        let pat = random_bytes(4096, 0x5555_aaaa_1234_9876);
+        while data.len() < 4 * 1024 * 1024 {
+            data.extend_from_slice(&pat);
+        }
+        data.extend_from_slice(&random_bytes(1024 * 1024, 0x0f0f_1234_5678_9abc));
+        let opts = ZCompressOpts {
+            alg: ALG_LZ4HC,
+            level: Some(9),
+            blkszbits: BLKSZBITS,
+            max_pcluster_blocks: 16,
+            zero_padding: true,
+        };
+        let serial = compress_file(&data, &opts).unwrap().unwrap();
+        for threads in [2usize, 3, 8] {
+            let par = compress_file_parallel(&data, &opts, threads).unwrap().unwrap();
+            assert_eq!(par.meta, serial.meta, "meta differs with {threads} threads");
+            assert_eq!(par.data, serial.data, "data differs with {threads} threads");
+            assert_eq!(par.nblocks, serial.nblocks);
+            assert_eq!(par.big_pcluster, serial.big_pcluster);
+        }
+        roundtrip(ALG_LZ4HC, 16, &data);
     }
 }
