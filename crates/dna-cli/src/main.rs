@@ -20,6 +20,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("simg2img", "sparse 转 raw"),
     ("payload", "解包 payload.bin"),
     ("payload-pack", "生成 payload.bin (OTA payload)"),
+    ("packproj", "按工程目录批量打包 EROFS 分区"),
+    ("mksuper", "由各分区镜像合成 super"),
+    ("lpdump", "打印 LP 元数据"),
+    ("interactive", "交互式命令行模式"),
     ("plugins", "列出已注册插件 (v1 仅编译期注册)"),
     ("plugin", "插件管理: plugin list|info <name>|run <name> [args]"),
 ];
@@ -99,6 +103,279 @@ fn run_plugin_mgmt(rest: &[String], registry: &dna_core::plugin::PluginRegistry)
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MenuChoice {
+    Command(&'static str),
+    Help,
+    Exit,
+    Invalid,
+}
+
+fn parse_menu_choice(input: &str) -> MenuChoice {
+    let input = input.trim();
+    match input {
+        "q" | "quit" | "exit" => return MenuChoice::Exit,
+        "h" | "help" | "?" => return MenuChoice::Help,
+        _ => {}
+    }
+
+    if let Ok(number) = input.parse::<usize>() {
+        return number
+            .checked_sub(1)
+            .and_then(|index| cmds::TOOLS.get(index).copied())
+            .map(MenuChoice::Command)
+            .unwrap_or(MenuChoice::Invalid);
+    }
+
+    cmds::TOOLS
+        .iter()
+        .copied()
+        .find(|name| *name == input)
+        .map(MenuChoice::Command)
+        .unwrap_or(MenuChoice::Invalid)
+}
+
+fn parse_args_line(input: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut token_started = false;
+
+    let mut characters = input.chars().peekable();
+    while let Some(ch) = characters.next() {
+        if escaped {
+            current.push(ch);
+            token_started = true;
+            escaped = false;
+            continue;
+        }
+
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else if delimiter == '"' && ch == '\\' {
+                if matches!(characters.peek().copied(), Some('"') | Some('\\')) {
+                    escaped = true;
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                token_started = true;
+                match characters.peek().copied() {
+                    Some(next) if next.is_whitespace() || matches!(next, '\\' | '\'' | '"') => {
+                        escaped = true;
+                    }
+                    Some(_) => current.push(ch),
+                    None => escaped = true,
+                }
+            }
+            '\'' | '"' => {
+                quote = Some(ch);
+                token_started = true;
+            }
+            c if c.is_whitespace() => {
+                if token_started {
+                    args.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                token_started = true;
+            }
+        }
+    }
+
+    if escaped {
+        return Err("行末的反斜杠缺少要转义的字符".to_string());
+    }
+    if let Some(delimiter) = quote {
+        return Err(format!("引号 {delimiter} 未闭合"));
+    }
+    if token_started {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn interactive_loop<R, W, E, F>(
+    input: &mut R,
+    output: &mut W,
+    errors: &mut E,
+    mut dispatch: F,
+) -> i32
+where
+    R: std::io::BufRead,
+    W: std::io::Write,
+    E: std::io::Write,
+    F: FnMut(&[String]) -> i32,
+{
+    loop {
+        let _ = writeln!(output, "\nDNA+ 交互式命令行");
+        for (index, command) in cmds::TOOLS.iter().enumerate() {
+            let _ = writeln!(output, "  {:>2}. {}", index + 1, command);
+        }
+        let _ = writeln!(output, "输入编号或命令名；h 查看帮助，q 退出。");
+        let _ = write!(output, "命令 > ");
+        let _ = output.flush();
+
+        let mut choice_line = String::new();
+        match input.read_line(&mut choice_line) {
+            Ok(0) => return 0,
+            Ok(_) => {}
+            Err(error) => {
+                let _ = writeln!(errors, "读取命令选择失败: {error}");
+                return 1;
+            }
+        }
+
+        match parse_menu_choice(&choice_line) {
+            MenuChoice::Exit => return 0,
+            MenuChoice::Help => {
+                let _ = write!(output, "{}", cmds::usage());
+                continue;
+            }
+            MenuChoice::Invalid => {
+                let _ = writeln!(
+                    errors,
+                    "无效选择 '{}'; 请输入列表中的编号或命令名。",
+                    choice_line.trim()
+                );
+                continue;
+            }
+            MenuChoice::Command(command) => {
+                let _ = writeln!(
+                    output,
+                    "为 {command} 输入参数（带空格的路径请加引号；q 返回菜单）："
+                );
+                let _ = write!(output, "参数 > ");
+                let _ = output.flush();
+
+                let mut args_line = String::new();
+                match input.read_line(&mut args_line) {
+                    Ok(0) => return 0,
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = writeln!(errors, "读取命令参数失败: {error}");
+                        return 1;
+                    }
+                }
+                if args_line.trim() == "q" {
+                    continue;
+                }
+
+                let parsed_args = match parse_args_line(&args_line) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        let _ = writeln!(errors, "参数格式错误: {error}");
+                        continue;
+                    }
+                };
+                let mut command_args = Vec::with_capacity(parsed_args.len() + 1);
+                command_args.push(command.to_string());
+                command_args.extend(parsed_args);
+                let status = dispatch(&command_args);
+                if status != 0 {
+                    let _ = writeln!(
+                        errors,
+                        "命令 {command} 返回退出码 {status}，可继续选择命令。"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn run_interactive() -> i32 {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    let mut errors = stderr.lock();
+    interactive_loop(&mut input, &mut output, &mut errors, cmds::dispatch)
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::{interactive_loop, parse_args_line, parse_menu_choice, MenuChoice};
+    use std::io::Cursor;
+
+    #[test]
+    fn menu_accepts_number_and_command_name() {
+        assert_eq!(parse_menu_choice("1"), MenuChoice::Command("zstd"));
+        assert_eq!(parse_menu_choice("mkerofs"), MenuChoice::Command("mkerofs"));
+    }
+
+    #[test]
+    fn menu_rejects_unknown_and_out_of_range_choices() {
+        assert_eq!(parse_menu_choice("0"), MenuChoice::Invalid);
+        assert_eq!(parse_menu_choice("999"), MenuChoice::Invalid);
+        assert_eq!(parse_menu_choice("not-a-command"), MenuChoice::Invalid);
+    }
+
+    #[test]
+    fn argument_parser_preserves_quoted_and_escaped_spaces() {
+        let parsed = parse_args_line(
+            r#"--out "dir with space/out.img" 'single path.img' escaped\ space """#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "--out",
+                "dir with space/out.img",
+                "single path.img",
+                "escaped space",
+                ""
+            ]
+        );
+        assert_eq!(
+            parse_args_line(r#""C:\Users\Tester\ROM image.img""#).unwrap(),
+            vec![r"C:\Users\Tester\ROM image.img"]
+        );
+        assert_eq!(
+            parse_args_line(r"C:\temp\super.img").unwrap(),
+            vec![r"C:\temp\super.img"]
+        );
+        assert!(parse_args_line("'unterminated").is_err());
+        assert!(parse_args_line("trailing\\").is_err());
+    }
+
+    #[test]
+    fn invalid_selection_reports_error_and_loop_continues() {
+        let mut input = Cursor::new("999\ngettype\n\"path with space.img\"\nq\n");
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let mut dispatched = Vec::<Vec<String>>::new();
+
+        let status = interactive_loop(&mut input, &mut output, &mut errors, |args| {
+            dispatched.push(args.to_vec());
+            0
+        });
+
+        assert_eq!(status, 0);
+        assert_eq!(
+            dispatched,
+            vec![vec![
+                "gettype".to_string(),
+                "path with space.img".to_string()
+            ]]
+        );
+        assert!(String::from_utf8(errors)
+            .unwrap()
+            .contains("无效选择 '999'"));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().cloned().unwrap_or_else(|| "dna".to_string());
@@ -122,6 +399,7 @@ fn main() {
             );
             std::process::exit(0);
         }
+        "interactive" => std::process::exit(run_interactive()),
         _ => {}
     }
 
@@ -150,6 +428,9 @@ fn main() {
         "simg2img" => cmds::simg2img::run(rest),
         "payload" => cmds::payload::run(rest),
         "payload-pack" | "payloadpack" => cmds::payloadpack::run(rest),
+        "packproj" => cmds::packproj::run(rest),
+        "mksuper" => cmds::mksuper::run(rest),
+        "lpdump" => cmds::lpdump::run(rest),
         "plugins" => {
             print_plugin_list(&registry);
             0

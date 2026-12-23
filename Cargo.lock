@@ -1223,6 +1223,7 @@ version = "0.1.0"
 dependencies = [
  "dna-core",
  "jni 0.21.1",
+ "serde_json",
  "tempfile",
 ]
 

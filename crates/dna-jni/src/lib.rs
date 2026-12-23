@@ -982,7 +982,7 @@ mod tests {
     fn dispatch_via_json_string() {
         let p = temp_file("img2.bin", b"hello");
         let mut sink = VecSink::default();
-        let arg = format!(r#"["getsize","{}"]"#, p.to_str().unwrap());
+        let arg = serde_json::to_string(&["getsize", p.to_str().unwrap()]).unwrap();
         let r = run_args_json(&arg, &mut sink);
         assert_eq!(r.code, 0, "{}", r.json);
         assert_eq!(sink.started.lock().unwrap().len(), 1);

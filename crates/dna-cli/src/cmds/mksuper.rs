@@ -69,6 +69,50 @@ fn free_space(_path: &Path) -> Option<u64> {
     None
 }
 
+fn validate_super_image<F>(out_final: &Path, dispatch: F) -> i32
+where
+    F: FnOnce(&[String]) -> i32,
+{
+    let dump_args = vec![
+        "lpdump".to_string(),
+        out_final.to_string_lossy().into_owned(),
+    ];
+    let code = dispatch(&dump_args);
+    if code != 0 {
+        eprintln!(
+            "dna mksuper: lpdump 校验失败 (退出码 {code}): {}",
+            out_final.display()
+        );
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_super_image;
+    use std::path::Path;
+
+    #[test]
+    fn lpdump_failure_is_surfaced_as_mksuper_failure() {
+        let code = validate_super_image(Path::new("super.img"), |args| {
+            assert_eq!(args.first().map(String::as_str), Some("lpdump"));
+            assert_eq!(args.get(1).map(String::as_str), Some("super.img"));
+            7
+        });
+
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn lpdump_success_keeps_mksuper_successful() {
+        let code = validate_super_image(Path::new("super.img"), |_| 0);
+
+        assert_eq!(code, 0);
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut img_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -364,11 +408,10 @@ pub fn run(args: &[String]) -> i32 {
     // raw 结果运行 lpdump
     if !sparse_out {
         println!("--- lpdump ---");
-        let dump_args = vec![
-            "lpdump".to_string(),
-            out_final.to_string_lossy().into_owned(),
-        ];
-        let _ = crate::cmds::dispatch(&dump_args);
+        let code = validate_super_image(&out_final, |args| crate::cmds::dispatch(args));
+        if code != 0 {
+            return code;
+        }
     }
 
     0
