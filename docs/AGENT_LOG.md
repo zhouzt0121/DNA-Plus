@@ -62,8 +62,8 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-18 08:18 erofs-root-owner done in 2 round(s) by bailu-2.9-preview: mkerofs ignores fs_config for the root dir
 
 
-## terminal-ui — interactive CLI terminal mode (local retry; platform checks pending)
+## terminal-ui — interactive CLI terminal mode (verified)
 - 2026-12-24: Bailu 2.8 did not return code in this retry; implemented `dna interactive` locally in Rust using the existing command table and dispatcher. Supports numbered/name selection, help, quit/EOF, quoted and escaped arguments (including Windows paths), and recovery after invalid input or command errors.
-- Verification: `cargo test -p dna-cli` passed (17 unit tests and 2 command-registry integration tests); `git diff --check` passed.
-- Cross-platform CI on PR commit `4dd0244`: Linux and Android passed; the Windows build passed but tests exposed `dna-jni::tests::dispatch_via_json_string` constructing JSON with an unescaped Windows path.
-- Fix: build the test input with `serde_json::to_string` (`serde_json` added as a dev-dependency). Both `cargo test -p dna-jni --lib dispatch_via_json_string` and `cargo test --workspace --release --locked` pass locally; keep this task open until CI on the updated branch confirms the fix.
+- Verification: `cargo test -p dna-cli` passed (17 unit tests and 2 command-registry integration tests); the focused `dna-jni` regression test, `cargo test --workspace --release --locked`, and `git diff --check` passed locally.
+- Cross-platform CI on PR commit `4dd0244`: Linux and Android passed; Windows tests exposed `dna-jni::tests::dispatch_via_json_string` building JSON with an unescaped Windows path. The fixture now uses `serde_json::to_string` with `serde_json` as a dev-dependency.
+- PR #1 head `5da6a65`: all six GitHub Actions checks passed (Linux, Windows, and Android for push and pull request). PR remains open and unmerged.
