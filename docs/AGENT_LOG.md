@@ -60,3 +60,9 @@ existing CLI behaviour are unchanged by this plan.
 - 2026-12-17 17:29 erofs-check-cli CRASHED (RuntimeError: all Bailu models failed: HTTP Error 404: Not Found): wire `dna erofs-check` + make mkerofs actually parallel
 - 2026-12-18 05:21 erofs-check-cli done in 2 round(s) by bailu-2.9-preview: wire `dna erofs-check` + make mkerofs actually parallel
 - 2026-12-18 08:18 erofs-root-owner done in 2 round(s) by bailu-2.9-preview: mkerofs ignores fs_config for the root dir
+
+
+## terminal-ui — interactive CLI terminal mode (local retry; platform checks pending)
+- 2026-12-24: Bailu 2.8 did not return code in this retry; implemented `dna interactive` locally in Rust using the existing command table and dispatcher. Supports numbered/name selection, help, quit/EOF, quoted and escaped arguments (including Windows paths), and recovery after invalid input or command errors.
+- Verification: `cargo test -p dna-cli` passed (17 unit tests and 2 command-registry integration tests); `git diff --check` passed.
+- Cross-target checks: Windows MSVC and Android arm64 `cargo check` were attempted but stopped in the existing `zstd-sys` native build because this sandbox has no Windows cross C toolchain or Android NDK. Linux is verified; keep this task open until Windows and Android CI/build verification is available.
