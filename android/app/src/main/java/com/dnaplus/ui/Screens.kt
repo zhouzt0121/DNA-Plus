@@ -150,7 +150,7 @@ fun RunScreen(dark: Boolean, title: String, lines: List<String>, running: Boolea
                 style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFF9FFF9F)),
             )
         }
-        if (running) Card(colors) { Line(colors, "取消任务", onClick = onCancel) }
+        if (running) Group(colors = colors) { Line(colors, "取消任务", onClick = onCancel) }
     }
 }
 
@@ -181,8 +181,8 @@ private fun <T> loaded(key: Any?, load: () -> T): T? {
 @Composable
 private fun Loading(dark: Boolean, list: List<*>?, empty: String): Boolean {
     val colors = CouiPageDefaults.themeColors(dark)
-    if (list == null) { Card(colors) { Line(colors, "正在读取…") }; return false }
-    if (list.isEmpty()) { Card(colors) { Line(colors, empty) }; return false }
+    if (list == null) { Group(colors = colors) { Line(colors, "正在读取…") }; return false }
+    if (list.isEmpty()) { Group(colors = colors) { Line(colors, empty) }; return false }
     return true
 }
 
@@ -191,7 +191,9 @@ private fun Loading(dark: Boolean, list: List<*>?, empty: String): Boolean {
  */
 @Composable
 fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShown: String,
+                 visible: androidx.compose.runtime.MutableState<Boolean>, session: Int,
                  onDismiss: () -> Unit, run: (String, Ops.() -> Unit) -> Unit) {
+    androidx.compose.runtime.key(session) {
     val colors = CouiPageDefaults.themeColors(dark)
     val sel = remember(key) { mutableStateListOf<String>() }
     var del by remember(key) { mutableStateOf(false) }
@@ -200,7 +202,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
             val files = loaded(key) { ops.payloads() }
             var file by remember { mutableStateOf<String?>(null) }
             val parts = loaded(file) { file?.let { ops.payloadPartitions(it) } }
-            Sheet(dark, "Payload Dumper", "提取到：$proShown", confirmEnabled = file != null, onDismiss = onDismiss,
+            Sheet(dark, visible, "Payload Dumper", "提取到：$proShown", confirmEnabled = file != null, onDismiss = onDismiss,
                 onConfirm = { val f = file!!; val p = sel.toList(); run("Payload Dumper") { payload(f, p, del) } }) {
                 Label(colors, "选择 payload 文件")
                 if (Loading(dark, files, "工程内没有 .bin / .zip")) {
@@ -217,7 +219,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
         }
         "datbr" -> {
             val list = loaded(key) { ops.dats() }
-            Sheet(dark, "分解 dat-br", "支持多选，转换后自动分解", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+            Sheet(dark, visible, "分解 dat-br", "支持多选，转换后自动分解", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); run("分解 dat-br") { datBr(l, del) } }) {
                 if (Loading(dark, list, "工程内没有 new.dat / new.dat.br")) CheckList(dark, list!!.map { it to it }, sel, true)
                 SwitchLine(dark, "删除源文件", del) { del = it }
@@ -225,7 +227,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
         }
         "unimg" -> {
             val list = loaded(key) { ops.imagesWithType() }
-            Sheet(dark, "分解 img", "自动识别格式，分解到：$droShown", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+            Sheet(dark, visible, "分解 img", "自动识别格式，分解到：$droShown", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); run("分解 img") { extract(l, del) } }) {
                 if (Loading(dark, list, "工程内没有 .img")) CheckList(dark, list!!.map { (n, t) -> n to "$n ($t)" }, sel, true)
                 SwitchLine(dark, "删除源文件", del) { del = it }
@@ -235,7 +237,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
             val has = loaded(key) { ops.hasSuper() }
             val parts = loaded("$key-p") { if (ops.hasSuper()) ops.superPartitions() else emptyList() }
             var auto by remember { mutableStateOf(true) }
-            Sheet(dark, "分解 super", if (has == false) "未发现：super.img" else "已识别：$proShown/super.img",
+            Sheet(dark, visible, "分解 super", if (has == false) "未发现：super.img" else "已识别：$proShown/super.img",
                 confirmEnabled = has == true, onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); val a = auto; run("分解 super") { superUnpack(l, a, del) } }) {
                 if (has == true) {
@@ -250,7 +252,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
             val list = loaded(key) { ops.unpackedDirs() }
             var o by remember { mutableStateOf(MkImgOptions()) }
             val cmps = listOf("lz4", "lz4hc", "lzma", "zstd")
-            Sheet(dark, "合成 img", "输出到：$proShown/out", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+            Sheet(dark, visible, "合成 img", "输出到：$proShown/out", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); val opt = o; run("合成 img") { mkimg(l, opt) } }) {
                 if (Loading(dark, list, "还没有分解过的目录")) CheckList(dark, list!!.map { it to it }, sel, true)
                 Label(colors, "打包方式")
@@ -276,7 +278,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
             var o by remember { mutableStateOf(MkSuperOptions()) }
             var size by remember { mutableStateOf("8.5") }
             val types = listOf("A", "AB", "VAB")
-            Sheet(dark, "合成 super", "输出到：$proShown/out", confirmEnabled = sel.isNotEmpty() && size.toDoubleOrNull() != null && o.group.isNotBlank(),
+            Sheet(dark, visible, "合成 super", "输出到：$proShown/out", confirmEnabled = sel.isNotEmpty() && size.toDoubleOrNull() != null && o.group.isNotBlank(),
                 onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); val opt = o.copy(sizeGb = size.toDouble()); run("合成 super") { mksuper(l, opt) } }) {
                 Label(colors, "选择要打包的 IMG（工程内全部 img）")
@@ -294,14 +296,14 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
         }
         "mkpayload" -> {
             val list = loaded(key) { ops.images() }
-            Sheet(dark, "合成 payload", "输出到：$proShown/out/payload.bin", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+            Sheet(dark, visible, "合成 payload", "输出到：$proShown/out/payload.bin", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); run("合成 payload") { mkpayload(l) } }) {
                 if (Loading(dark, list, "工程内没有 .img")) CheckList(dark, list!!.map { it to it }, sel, true)
             }
         }
         "avb" -> {
             val list = loaded(key) { ops.vbmetaImages() }
-            Sheet(dark, "去除 AVB2.0 校验", "0x7B 写入 0x01（仅关闭 dm-verity），原文件备份为 .bak", confirmEnabled = sel.isNotEmpty(),
+            Sheet(dark, visible, "去除 AVB2.0 校验", "0x7B 写入 0x01（仅关闭 dm-verity），原文件备份为 .bak", confirmEnabled = sel.isNotEmpty(),
                 onDismiss = onDismiss, onConfirm = { val l = sel.toList(); run("去除 AVB2.0 校验") { disableAvb(l) } }) {
                 if (Loading(dark, list, "工程内没有 vbmeta*.img")) CheckList(dark, list!!.map { it to it }, sel, true)
             }
@@ -328,7 +330,7 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
                 }
             }
             var level by remember { mutableIntStateOf(19) }
-            Sheet(dark, title, confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss, onConfirm = {
+            Sheet(dark, visible, title, confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss, onConfirm = {
                 val l = sel.toList(); val lv = level; val d = del
                 run(title) {
                     when (key) {
@@ -349,35 +351,39 @@ fun FeatureSheet(dark: Boolean, key: String, ops: Ops, proShown: String, droShow
         }
         "dump" -> {
             val parts = loaded(key) { ops.blockPartitions() }
-            Sheet(dark, "分区导出", "导出到：$proShown", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+            Sheet(dark, visible, "分区导出", "导出到：$proShown", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
                 onConfirm = { val l = sel.toList(); run("分区导出") { dumpPartitions(l) } }) {
                 if (Loading(dark, parts, "无法读取 /dev/block/by-name")) CheckList(dark, parts!!.map { it to it }, sel, true)
             }
         }
     }
+    }
 }
 
 /** Selection, creation and deletion of projects. */
 @Composable
-fun ProjectSheet(dark: Boolean, key: String, projects: List<String>?, current: String?, onDismiss: () -> Unit,
+fun ProjectSheet(dark: Boolean, key: String, projects: List<String>?, current: String?,
+                visible: androidx.compose.runtime.MutableState<Boolean>, session: Int, onDismiss: () -> Unit,
                  onPick: (String) -> Unit, onCreate: (String) -> Unit, onDelete: (List<String>) -> Unit) {
+    androidx.compose.runtime.key(session) {
     val colors = CouiPageDefaults.themeColors(dark)
     val sel = remember(key) { mutableStateListOf<String>().apply { if (key == "pick" && current != null) add(current) } }
     when (key) {
-        "pick" -> Sheet(dark, "选择工程", "/storage/emulated/0/DNA/", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
+        "pick" -> Sheet(dark, visible, "选择工程", "/storage/emulated/0/DNA/", confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss,
             onConfirm = { onPick(sel.first()) }) {
             if (Loading(dark, projects, "还没有工程，先新建一个")) CheckList(dark, projects!!.map { it to it }, sel, false)
         }
         "new" -> {
             var name by remember { mutableStateOf("") }
-            Sheet(dark, "新建工程", "自动加 DNA_ 前缀", confirm = "新建", confirmEnabled = name.isNotBlank(), onDismiss = onDismiss,
+            Sheet(dark, visible, "新建工程", "自动加 DNA_ 前缀", confirm = "新建", confirmEnabled = name.isNotBlank(), onDismiss = onDismiss,
                 onConfirm = { onCreate(name) }) {
                 Field(dark, name, "工程名，如 C17") { name = it }
             }
         }
-        "del" -> Sheet(dark, "删除工程", "同时删除工程目录和分解数据，无法恢复", confirm = "删除", danger = true,
+        "del" -> Sheet(dark, visible, "删除工程", "同时删除工程目录和分解数据，无法恢复", confirm = "删除",
             confirmEnabled = sel.isNotEmpty(), onDismiss = onDismiss, onConfirm = { onDelete(sel.toList()) }) {
             if (Loading(dark, projects, "没有可删除的工程")) CheckList(dark, projects!!.map { it to it }, sel, true)
         }
+    }
     }
 }
