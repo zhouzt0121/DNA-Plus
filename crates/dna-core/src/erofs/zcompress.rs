@@ -66,8 +66,8 @@
 //! in [`crate::lz4hc`] (hash chains, levels 1-12, default 9), producing
 //! a raw LZ4 block decodable by lz4_flex and by the EROFS decompressor;
 //! the on-disk algorithm id remains 0 (LZ4).  DEFLATE is raw deflate
-//! (no zlib header), ZSTD uses the `zstd` C crate for encoding only (the
-//! one allowed C exception), and LZMA is MicroLZMA (raw LZMA1 lc=3 lp=0
+//! (no zlib header), ZSTD uses the pure-Rust `zstd-native`
+//! encoder (via `crate::zstdcmd`, default level 3), and LZMA is MicroLZMA (raw LZMA1 lc=3 lp=0
 //! pb=2, no end marker, first byte replaced by `!props`).
 
 use std::io::Write as _;
@@ -237,8 +237,7 @@ fn compress_alg(alg: u8, input: &[u8], level: Option<i32>) -> Result<Vec<u8>> {
         }
         ALG_ZSTD => {
             let lvl = level.unwrap_or(3);
-            zstd::bulk::compress(input, lvl)
-                .map_err(|e| DnaError::other(format!("zstd compress: {e}")))
+            Ok(crate::zstdcmd::compress_bytes(input, lvl))
         }
         other => Err(DnaError::invalid(format!(
             "unknown compression algorithm {other}"

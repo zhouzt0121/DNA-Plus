@@ -1,32 +1,31 @@
 package com.dnaplus.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.painterResource
+import com.dnaplus.R
+import com.itos.coui.icon.Icon
 import com.itos.coui.layout.CouiPageDefaults
 import com.itos.coui.layout.Scaffold
 import com.itos.coui.scroll.couiVerticalScroll
-import com.itos.coui.shape.CouiShape
-import com.itos.coui.text.CouiTextKind
-import com.itos.coui.text.Text
 import com.itos.coui.topappbar.CouiTopAppBarDefaults
 import com.itos.coui.topappbar.LargeTopAppBar
+import com.itos.coui.topappbar.TopAppBarButton
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Color
+import com.itos.coui.theme.LocalCouiContentColor
+import com.itos.coui.theme.LocalCouiTextStyle
+import androidx.compose.ui.text.style.TextOverflow
 
 /** COUI page: large collapsing title, optional back button, scrolling column body. */
 @Composable
@@ -45,15 +44,28 @@ fun Page(
         containerColor = colors.background,
         topBar = {
             LargeTopAppBar(
-                title = { Text(text = title, kind = CouiTextKind.TopBar, color = colors.title, maxLines = 1) },
+                // BasicText with LocalCouiTextStyle inherits the style LargeTopAppBar provides (HomeTitle, 40sp); the bar itself
+                // scales it down to the 18sp toolbar size when collapsed. A fixed TopBar kind (18sp)
+                // would be scaled a second time and end up ~8sp.
+                title = {
+                    val titleStyle = LocalCouiTextStyle.current
+                    CompositionLocalProvider(LocalCouiContentColor provides colors.title) {
+                        BasicText(
+                            text = title,
+                            style = titleStyle.copy(color = colors.title),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
                 navigationIcon = {
                     if (onBack != null) {
-                        val source = remember { MutableInteractionSource() }
-                        Box(
-                            Modifier.size(48.dp).clip(CouiShape(24.dp, 2f))
-                                .clickable(source, indication = null, role = Role.Button, onClick = onBack),
-                            contentAlignment = Alignment.Center,
-                        ) { Text(text = "‹", kind = CouiTextKind.TopBar, color = colors.title) }
+                        TopAppBarButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.coui_back_outlined),
+                                contentDescription = "返回",
+                            )
+                        }
                     }
                 },
                 scrollBehavior = behavior,
@@ -63,9 +75,11 @@ fun Page(
         },
     ) { inner ->
         val padding = remember(behavior, inner, density) { behavior.state.contentPadding(inner, density) }
+        // The bar inset stays outside the scroll viewport, so scrolled content is clipped at the
+        // current bottom edge of the (collapsing) title bar instead of sliding underneath it.
         Column(
-            Modifier.fillMaxSize().couiVerticalScroll(scrollState)
-                .padding(padding).consumeWindowInsets(inner)
+            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(inner)
+                .couiVerticalScroll(scrollState)
                 .padding(bottom = CouiPageDefaults.groupSpacing),
             content = content,
         )

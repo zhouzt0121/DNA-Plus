@@ -383,7 +383,7 @@ mod tests {
             v.extend(vec![0x55u8; BS]);
             v
         };
-        let vendor_zstd = zstd::bulk::compress(&vendor_zstd_raw, 3).unwrap();
+        let vendor_zstd = crate::zstdcmd::compress_bytes(&vendor_zstd_raw, 3);
 
         let mut blobs: Vec<u8> = Vec::new();
         let next = |blobs: &mut Vec<u8>, data: &[u8]| -> (u64, u64) {
