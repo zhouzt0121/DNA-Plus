@@ -169,10 +169,8 @@ pub fn compress(fmt: Format, input: &[u8]) -> Result<Vec<u8>> {
         Format::Lz4Legacy => lz4_legacy_compress(input, false),
         Format::Lz4Lg => lz4_legacy_compress(input, true),
         Format::Zstd => {
-            // zstd crate is allowed ONLY for encoding.
-            let out = zstd::stream::encode_all(Cursor::new(input), 19)
-                .map_err(|e| DnaError::Format(format!("zstd compress failed: {e}")))?;
-            Ok(out)
+            // Pure-Rust encoding via zstd-native at level 19 (same as the former zstd::stream::encode_all).
+            Ok(crate::zstdcmd::compress_bytes_streamed(input, 19))
         }
         Format::Lzop => Err(DnaError::unsupported("lzop is not supported")),
     }

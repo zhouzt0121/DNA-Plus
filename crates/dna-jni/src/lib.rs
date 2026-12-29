@@ -924,6 +924,12 @@ mod tests {
         assert!(parse_args_json(r#"[123]"#).is_err());
         // whitespace fallback
         assert_eq!(parse_args_json("gettype /p").unwrap(), vec!["gettype", "/p"]);
+        let windows_path = r"C:\Users\runneradmin\AppData\Local\Temp\img.bin";
+        let windows_json = format!(r#"["getsize","{}"]"#, json_escape(windows_path));
+        assert_eq!(
+            parse_args_json(&windows_json).unwrap(),
+            vec!["getsize".to_string(), windows_path.to_string()]
+        );
     }
 
     #[test]
@@ -982,7 +988,7 @@ mod tests {
     fn dispatch_via_json_string() {
         let p = temp_file("img2.bin", b"hello");
         let mut sink = VecSink::default();
-        let arg = format!(r#"["getsize","{}"]"#, p.to_str().unwrap());
+        let arg = format!(r#"["getsize","{}"]"#, json_escape(p.to_str().unwrap()));
         let r = run_args_json(&arg, &mut sink);
         assert_eq!(r.code, 0, "{}", r.json);
         assert_eq!(sink.started.lock().unwrap().len(), 1);

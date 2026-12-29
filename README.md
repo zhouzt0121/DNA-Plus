@@ -47,9 +47,11 @@ DNA+ 可用于处理 Android 构建与刷机过程中常见的镜像与文件格
 
 Release 构建默认开启优化：`opt-level = 3`、`lto = true`、`codegen-units = 1`、`strip = true`。
 
-### 唯一的 C 例外
+### 纯 Rust 实现
 
-DNA+ 是纯 Rust 项目，**唯一的例外是 zstd 编码**：压缩（编码）通过 `zstd` crate 调用 C 版 zstd 库实现；所有解码（包括 zstd 解码）均使用纯 Rust 实现（如 `ruzstd`）。除此之外，项目不依赖任何原始 dna 的 C/C++ 代码。
+DNA+ 的核心逻辑全部使用 Rust 实现，不通过 FFI 调用原始 dna 的 C/C++ 代码。zstd 解码使用纯 Rust 的 `ruzstd` crate，编码使用纯 Rust 的 `zstd-native` crate（libzstd 1.6.0 的 Rust 移植，无依赖、无 C 代码；不再依赖 C 版 libzstd / `zstd-sys`）。
+
+`dna zstd` 的级别 `1..=22` 会原样传给 `zstd-native`，各级别真实生效（默认级别 3，`compress` 的 zstd 格式仍用级别 19，erofs zstd 默认级别 3）；`-T`/`--threads`（含 `-T0`）会启用多线程压缩。输出与原来的 C 编码器逐字节一致。
 
 ## 子命令
 
@@ -57,7 +59,7 @@ DNA+ 是纯 Rust 项目，**唯一的例外是 zstd 编码**：压缩（编码�
 
 | 命令 | 说明 | 一行用法 |
 | --- | --- | --- |
-| `zstd` | zstd 压缩/解压 | `dna zstd [-d] <file>...` |
+| `zstd` | zstd 压缩/解压（纯 Rust；支持级别 1-22 与多线程） | `dna zstd [-d] [-#] [-T#] <file>...` |
 | `unzip` | 解压 ZIP | `dna unzip <archive.zip> [target_dir]` |
 | `gettype` | 读取文件格式 | `dna gettype <file>` |
 | `getsize` | 读取目录大小 | `dna getsize <dir>` |

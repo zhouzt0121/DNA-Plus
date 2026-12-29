@@ -291,9 +291,9 @@ mod tests {
 
     #[test]
     fn zstd_roundtrip() {
-        // zstd crate allowed only for encoding; decoding must be ruzstd.
+        // Encode and decode both via pure-Rust ruzstd.
         let data: Vec<u8> = (0..8000u32).map(|i| ((i / 13) % 256) as u8).collect();
-        let compressed = zstd::bulk::compress(&data, 3).unwrap();
+        let compressed = crate::zstdcmd::compress_bytes(&data, 3);
         let out = decompress(ALG_ZSTD, &compressed, data.len(), false).unwrap();
         assert_eq!(out, data);
     }
