@@ -33,5 +33,7 @@ dependencies {
     implementation("androidx.compose.ui:ui:$compose")
     implementation("androidx.compose.foundation:foundation:$compose")
     implementation("androidx.compose.runtime:runtime:$compose")
+    implementation("androidx.compose.animation:animation:$compose")
+    implementation("androidx.compose.animation:animation-core:$compose")
     testImplementation("junit:junit:4.13.2")
 }

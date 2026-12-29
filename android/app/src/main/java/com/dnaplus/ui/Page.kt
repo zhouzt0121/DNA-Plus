@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -16,6 +17,7 @@ import com.dnaplus.R
 import com.itos.coui.icon.Icon
 import com.itos.coui.layout.CouiPageDefaults
 import com.itos.coui.layout.Scaffold
+import com.itos.coui.layout.rememberCouiImeInsets
 import com.itos.coui.scroll.couiVerticalScroll
 import com.itos.coui.topappbar.CouiTopAppBarDefaults
 import com.itos.coui.topappbar.LargeTopAppBar
@@ -79,6 +81,7 @@ fun Page(
         // current bottom edge of the (collapsing) title bar instead of sliding underneath it.
         Column(
             Modifier.fillMaxSize().padding(padding).consumeWindowInsets(inner)
+                .windowInsetsPadding(rememberCouiImeInsets())
                 .couiVerticalScroll(scrollState)
                 .padding(bottom = CouiPageDefaults.groupSpacing),
             content = content,

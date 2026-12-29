@@ -6,12 +6,13 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings as AndroidSettings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -22,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -36,6 +38,8 @@ import com.dnaplus.ui.HomeState
 import com.dnaplus.ui.MenuScreen
 import com.dnaplus.ui.ProjectSheet
 import com.dnaplus.ui.RunScreen
+import com.dnaplus.ui.ToastHost
+import com.dnaplus.ui.rememberToaster
 import com.itos.coui.theme.CouiTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +63,7 @@ fun App() {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val scope = rememberCoroutineScope()
+    val toaster = rememberToaster()
     val projects = remember { Projects(context) }
     val dnaPath = remember { Shell.dnaBinary(context.applicationInfo.nativeLibraryDir) }
     var rootMode by remember { mutableStateOf(prefs(context).getBoolean("root", false)) }
@@ -77,7 +82,6 @@ fun App() {
     var runningShell by remember { mutableStateOf<Shell?>(null) }
 
     fun shell() = Shell(dnaPath, rootMode)
-    fun toast(t: String) = Toast.makeText(context, t, Toast.LENGTH_SHORT).show()
     fun openSheet(key: String) {
         sheet = key
         sheetSession++
@@ -95,10 +99,10 @@ fun App() {
         if (rootAvailable == false && rootMode) { rootMode = false; prefs(context).edit().putBoolean("root", false).apply() }
     }
     LaunchedEffect(rootMode, storage, refresh) {
-        projectList = null
         val sh = shell()
-        projectList = withContext(Dispatchers.IO) { sh.mkdirs(if (rootMode) Projects.ROOT_REAL else Projects.EXTERNAL_ROOT); projects.list(sh) }
-        if (current != null && projectList?.contains(current) == false) { current = null; projects.current = null }
+        val listed = withContext(Dispatchers.IO) { sh.mkdirs(if (rootMode) Projects.ROOT_REAL else Projects.EXTERNAL_ROOT); projects.list(sh) }
+        projectList = listed
+        if (current != null && listed.contains(current) == false) { current = null; projects.current = null }
     }
 
     fun ops(): Ops? {
@@ -111,70 +115,88 @@ fun App() {
         val o = ops() ?: return
         runningShell = o.sh
         sheetVisible.value = false; log.clear(); runTitle = title; running = true; screen = Screen.Run
+        toaster.loading("job", "正在运行：$title")
         scope.launch {
             withContext(Dispatchers.IO) {
                 try { o.ensureOut(); o.work() } catch (e: Throwable) { log += "> 异常：${e.message}" }
             }
             running = false
             refresh++
+            val failed = log.any { it.contains("失败") || it.contains("异常") }
+            if (failed) toaster.error("job", "$title 已结束，请查看日志")
+            else toaster.success("job", "$title 已完成")
         }
     }
 
     CouiTheme(darkTheme = dark) {
-        BackHandler(enabled = screen != Screen.Home && !running) {
+        BackHandler(enabled = sheetVisible.value) { sheetVisible.value = false }
+        BackHandler(enabled = !sheetVisible.value && screen != Screen.Home && !running) {
             screen = if (screen == Screen.Run) Screen.Menu else Screen.Home
         }
-        when (screen) {
-            Screen.Home -> HomeScreen(
-                dark = dark,
-                s = HomeState(rootMode, rootAvailable, storage, File(dnaPath).exists(), current,
-                    current?.let { projects.pro(it) + "/" }),
-                onRootModeChange = { rootMode = it; prefs(context).edit().putBoolean("root", it).apply() },
-                onGrantStorage = {
-                    context.startActivity(Intent(AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:${context.packageName}")))
-                },
-                onSheet = { openSheet(it); if (it != "new") refresh++ },
-                onOpenMenu = { screen = Screen.Menu },
-                onPartitions = { openSheet("dump") },
-                onAbout = { screen = Screen.About },
-            )
-            Screen.Menu -> MenuScreen(dark, current?.let { projects.pro(it) + "/" } ?: "",
-                onSheet = { if (it == "todo") toast("后续补充") else openSheet(it) }) { screen = Screen.Home }
-            Screen.Run -> RunScreen(dark, runTitle, log, running, onCancel = { runningShell?.cancel() }) { screen = Screen.Menu }
-            Screen.About -> AboutScreen(dark) { screen = Screen.Home }
-        }
+        Box(Modifier.fillMaxSize()) {
+            when (screen) {
+                Screen.Home -> HomeScreen(
+                    dark = dark,
+                    s = HomeState(rootMode, rootAvailable, storage, File(dnaPath).exists(), current,
+                        current?.let { projects.pro(it) + "/" }, projectList?.size),
+                    onRootModeChange = { rootMode = it; prefs(context).edit().putBoolean("root", it).apply() },
+                    onGrantStorage = {
+                        context.startActivity(Intent(AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:${context.packageName}")))
+                    },
+                    onSheet = { openSheet(it); if (it != "new") refresh++ },
+                    onOpenMenu = { screen = Screen.Menu },
+                    onPartitions = { openSheet("dump") },
+                    onAbout = { screen = Screen.About },
+                )
+                Screen.Menu -> MenuScreen(dark, current?.let { projects.pro(it) + "/" } ?: "",
+                    onSheet = { if (it == "todo") toaster.show("后续补充") else openSheet(it) }) { screen = Screen.Home }
+                Screen.Run -> RunScreen(dark, runTitle, log, running, onCancel = {
+                    runningShell?.cancel()
+                    toaster.show("已请求取消任务")
+                }) { screen = Screen.Menu }
+                Screen.About -> AboutScreen(dark) { screen = Screen.Home }
+            }
 
-        val k = sheet
-        if (k == "pick" || k == "new" || k == "del") {
-            ProjectSheet(dark, k, projectList, current, sheetVisible, sheetSession, onDismiss = { sheetVisible.value = false },
-                onPick = { current = it; projects.current = it; sheetVisible.value = false },
-                onCreate = { name ->
-                    val sh = shell()
-                    scope.launch {
-                        val r = withContext(Dispatchers.IO) { projects.create(sh, name) }
-                        r.onSuccess { current = it; projects.current = it; sheetVisible.value = false; refresh++; toast("已创建 $it") }
-                            .onFailure { toast(it.message ?: "创建失败") }
+            val k = sheet
+            if (k == "pick" || k == "new" || k == "del") {
+                ProjectSheet(dark, k, projectList, current, sheetVisible, sheetSession, onDismiss = { sheetVisible.value = false },
+                    onPick = { current = it; projects.current = it; sheetVisible.value = false; toaster.success("project", "已选择 $it") },
+                    onCreate = { name ->
+                        val sh = shell()
+                        toaster.loading("project", "正在创建工程…")
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { projects.create(sh, name) }
+                            r.onSuccess { current = it; projects.current = it; sheetVisible.value = false; refresh++; toaster.success("project", "已创建 $it") }
+                                .onFailure { toaster.error("project", it.message ?: "创建失败") }
+                        }
+                    },
+                    onDelete = { names ->
+                        val sh = shell()
+                        toaster.loading("project", "正在删除工程…")
+                        scope.launch {
+                            withContext(Dispatchers.IO) { names.forEach { projects.delete(sh, it) } }
+                            if (current in names) current = null
+                            sheetVisible.value = false; refresh++; toaster.success("project", "已删除 ${names.size} 个工程")
+                        }
+                    })
+            } else if (k != null) {
+                val o = ops()
+                LaunchedEffect(k, current) {
+                    if (o == null) {
+                        sheetVisible.value = false
+                        toaster.error("project", "请先选择工程")
                     }
-                },
-                onDelete = { names ->
-                    val sh = shell()
-                    scope.launch {
-                        withContext(Dispatchers.IO) { names.forEach { projects.delete(sh, it) } }
-                        if (current in names) current = null
-                        sheetVisible.value = false; refresh++; toast("已删除 ${names.size} 个工程")
+                }
+                if (o != null) {
+                    val name = current!!
+                    FeatureSheet(dark, k, o, projects.pro(name), projects.dro(name, rootMode), sheetVisible, sheetSession,
+                        onDismiss = { sheetVisible.value = false }) { t, w ->
+                        startJob(t, w)
                     }
-                })
-        } else if (k != null) {
-            val o = ops()
-            if (o == null) { sheetVisible.value = false; toast("请先选择工程") }
-            else {
-                val name = current!!
-                FeatureSheet(dark, k, o, projects.pro(name), projects.dro(name, rootMode), sheetVisible, sheetSession,
-                    onDismiss = { sheetVisible.value = false }) { t, w ->
-                    startJob(t, w)
                 }
             }
+            ToastHost(toaster, dark)
         }
     }
 }
